@@ -7,6 +7,7 @@ import { logger } from '../logger';
 import { hitRateLimit } from './rateLimit';
 import { pollinationsUrl, hashId, STEP_IMAGE_ISSUES } from '@/lib/tokens';
 import { KITCHEN_SET_PROMPT, referenceLegend } from '@/lib/stepShots';
+import { checkImage, type CheckSpec } from './imageCheck';
 
 /**
  * Recipe & step imagery, resolved to a durable Vercel Blob URL and cached in
@@ -121,58 +122,135 @@ interface GeminiOpts {
   aspectRatio?: string;
 }
 
+/**
+ * Models to fall back to, in order, when the configured one can't be used with
+ * this API key (not enabled for the project, not served on this API version,
+ * retired). A wrong or unavailable model name must degrade to an older image
+ * model — not silently switch the whole site to no images.
+ */
+const FALLBACK_MODELS = ['gemini-3.1-flash-image', 'gemini-2.5-flash-image'];
+const API_VERSIONS = ['v1beta', 'v1'] as const;
+type ApiVersion = (typeof API_VERSIONS)[number];
+
+// What worked last time for a requested model (per warm instance), so the
+// probing below happens once rather than on every image.
+const resolvedRoute = new Map<string, { model: string; version: ApiVersion; rich: boolean; at: number }>();
+const ROUTE_TTL_MS = 60 * 60 * 1000;
+
+/** The model + API version that most recently produced an image for `requested` (for diagnostics). */
+export function geminiRouteFor(requested: string = config.geminiImageModel): { model: string; version: string } | null {
+  const r = resolvedRoute.get(requested);
+  return r ? { model: r.model, version: r.version } : null;
+}
+
+// A billing or key refusal (402 credits depleted, 401 bad key) applies to every
+// model on the account, so there is nothing to probe: stop calling Gemini for
+// a while (per warm instance) instead of sending a request per image that is
+// certain to be refused.
+const ACCOUNT_REFUSALS = new Set([401, 402]);
+let geminiPausedUntil = 0;
+let geminiPauseReason: string | null = null;
+
+/** Why Gemini calls are paused right now, if they are (for diagnostics). */
+export function geminiPause(): { until: number; reason: string } | null {
+  return Date.now() < geminiPausedUntil && geminiPauseReason ? { until: geminiPausedUntil, reason: geminiPauseReason } : null;
+}
+
 async function generateWithGemini(prompt: string, opts: GeminiOpts = {}): Promise<Generated | null> {
   const key = config.geminiApiKey;
   if (!key) return null;
+  if (Date.now() < geminiPausedUntil) return null;
+  const accountRefused = (status: number): boolean => {
+    if (!ACCOUNT_REFUSALS.has(status)) return false;
+    geminiPausedUntil = Date.now() + 10 * 60 * 1000;
+    geminiPauseReason = status === 402 ? 'Google AI Studio credits are depleted (402)' : 'Gemini rejected the API key (401)';
+    logger.error({ status }, `${geminiPauseReason} — pausing image generation for 10 minutes`);
+    return true;
+  };
 
   const parts: unknown[] = [];
   for (const ref of opts.references ?? []) parts.push({ inlineData: { mimeType: ref.mime, data: ref.data } });
   parts.push({ text: prompt });
 
-  // Attempt 1: richest request (explicit IMAGE modality, a wide 4:3 frame at the
-  // configured resolution, and a low thinking level to keep latency down).
-  // Attempt 2: the bare request, which every image model accepts. We fall back
-  // if the model rejects the config OR returns no image part — so a model or
-  // API-version quirk can never silently disable Gemini.
-  const model = opts.model ?? config.geminiImageModel;
-  const started = Date.now();
-  const first = await callGemini(key, model, parts, {
+  const requested = opts.model ?? config.geminiImageModel;
+  // Richest request: explicit IMAGE modality, the frame we want at the
+  // configured resolution, and a low thinking level to keep latency down.
+  const richConfig = {
     responseModalities: ['IMAGE'],
     imageConfig: { aspectRatio: opts.aspectRatio ?? '4:3', imageSize: config.geminiImageSize },
     thinkingConfig: { thinkingLevel: config.geminiThinkingLevel },
-  });
-  if (first !== 'retry') return first;
-  // Only worth a second call when the first was refused quickly (a config the
-  // model doesn't accept). After a slow miss there's no time left in the
-  // request to try again.
-  if (Date.now() - started > 12_000) return null;
-  const second = await callGemini(key, model, parts, undefined);
-  return second === 'retry' ? null : second;
+  };
+  // Older models reject imageSize/thinkingConfig; they still take the frame.
+  const plainConfig = { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: opts.aspectRatio ?? '4:3' } };
+
+  const known = resolvedRoute.get(requested);
+  if (known && Date.now() - known.at < ROUTE_TTL_MS) {
+    const r = await callGemini(key, known.model, known.version, parts, known.rich ? richConfig : plainConfig);
+    if (r.image) return r.image;
+    if (accountRefused(r.status)) return null;
+    if (r.slow) return null; // no time left in the request to probe alternatives
+    resolvedRoute.delete(requested); // it stopped working — probe again below
+  }
+
+  // Probe: each refusal comes back in well under a second, so walking the
+  // candidates is cheap. Stop as soon as something is slow (a timeout or a
+  // real generation that returned nothing) — that isn't a routing problem.
+  const started = Date.now();
+  const models = [requested, ...FALLBACK_MODELS.filter((m) => m !== requested)];
+  for (const model of models) {
+    versions: for (const version of API_VERSIONS) {
+      for (const rich of [true, false]) {
+        if (Date.now() - started > 12_000) return null;
+        const r = await callGemini(key, model, version, parts, rich ? richConfig : plainConfig);
+        if (r.image) {
+          resolvedRoute.set(requested, { model, version, rich, at: Date.now() });
+          if (model !== requested) {
+            logger.warn({ requested, using: model, version }, 'Configured Gemini image model is unavailable — using a fallback model');
+          }
+          return r.image;
+        }
+        if (accountRefused(r.status)) return null;
+        if (r.slow) return null;
+        // 404 = this model isn't served on this API version: the other config won't help.
+        if (r.status === 404) break;
+        // 429 = out of quota for this model: don't hammer it, move to the next model.
+        if (r.status === 429) break versions;
+      }
+    }
+  }
+  return null;
 }
 
-type GeminiResult = Generated | null | 'retry';
+interface GeminiCall {
+  image: Generated | null;
+  /** HTTP status of a refusal (0 when the request itself failed). */
+  status: number;
+  /** True when the call ran long enough that retrying would blow the request budget. */
+  slow: boolean;
+}
 
-async function callGemini(key: string, model: string, parts: unknown[], generationConfig?: Record<string, unknown>): Promise<GeminiResult> {
+async function callGemini(
+  key: string,
+  model: string,
+  version: ApiVersion,
+  parts: unknown[],
+  generationConfig: Record<string, unknown>,
+): Promise<GeminiCall> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
+  const started = Date.now();
+  const done = (image: Generated | null, status: number): GeminiCall => ({ image, status, slow: Date.now() - started > 8_000 });
   try {
-    const body: Record<string, unknown> = { contents: [{ parts }] };
-    if (generationConfig) body.generationConfig = generationConfig;
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      },
-    );
+    const res = await fetch(`https://generativelanguage.googleapis.com/${version}/models/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ parts }], generationConfig }),
+      signal: ctrl.signal,
+    });
     if (!res.ok) {
       const text = (await res.text()).slice(0, 300);
-      // A 400 while sending the optional config → retry the bare request instead.
-      if (res.status === 400 && generationConfig) return 'retry';
-      logger.warn({ status: res.status, body: text }, 'Gemini image request failed');
-      return null;
+      logger.warn({ status: res.status, model, version, body: text }, 'Gemini image request refused');
+      return done(null, res.status);
     }
     const data = (await res.json()) as { candidates?: { content?: { parts?: GeminiPart[] } }[] };
     for (const part of data.candidates?.[0]?.content?.parts ?? []) {
@@ -181,19 +259,60 @@ async function callGemini(key: string, model: string, parts: unknown[], generati
       const b64 = inline?.data;
       if (b64) {
         const mime = (part.inlineData?.mimeType ?? part.inline_data?.mime_type ?? 'image/png').toLowerCase();
-        return { buffer: Buffer.from(b64, 'base64'), mime: EXT[mime] ? mime : 'image/png' };
+        return done({ buffer: Buffer.from(b64, 'base64'), mime: EXT[mime] ? mime : 'image/png' }, 200);
       }
     }
-    // 200 but no image part — retry the bare request once before giving up.
-    if (generationConfig) return 'retry';
-    logger.warn('Gemini image response contained no image part');
-    return null;
+    logger.warn({ model, version }, 'Gemini image response contained no image part');
+    return { image: null, status: 200, slow: true }; // a real generation that produced nothing — don't loop on it
   } catch (err) {
-    logger.warn({ err: String(err) }, 'Gemini image generation errored');
-    return null;
+    logger.warn({ err: String(err), model, version }, 'Gemini image generation errored');
+    return { image: null, status: 0, slow: true };
   } finally {
     clearTimeout(timer);
   }
+}
+
+interface Checked {
+  img: Generated | null;
+  /** Gemini images actually generated (each is billed, passed or not). */
+  generations: number;
+  /** Why the last attempt was rejected, when it was. */
+  issues?: string[];
+}
+
+/**
+ * Generate, then have the photo checked against its brief by a vision model;
+ * one corrected retry if it fails (time permitting). `strict` (step photos): a
+ * photo that fails twice is not returned, since a wrong step photo teaches the
+ * wrong thing. Otherwise (heroes) the corrected second attempt is kept, as a
+ * card with no picture helps nobody.
+ */
+async function generateChecked(
+  prompt: string,
+  gopts: GeminiOpts,
+  check: CheckSpec | undefined,
+  opts: { retryWithinMs: number; strict: boolean },
+): Promise<Checked> {
+  const started = Date.now();
+  let attemptPrompt = prompt;
+  let generations = 0;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const img = await generateWithGemini(attemptPrompt, gopts);
+    if (!img) return { img: null, generations };
+    generations++;
+    if (!check) return { img, generations };
+    // The checker sees a 768px copy — plenty to judge, a fraction of the tokens.
+    const verdict = await checkImage(await toWebp(img, 768, 78), check);
+    if (verdict.pass) return { img, generations };
+    logger.warn({ kind: check.kind, attempt, issues: verdict.issues }, 'Generated photo failed its check');
+    if (attempt === 1 || Date.now() - started > opts.retryWithinMs) {
+      return { img: opts.strict ? null : img, generations, issues: verdict.issues };
+    }
+    attemptPrompt =
+      `${prompt}\n\nAn earlier attempt at this exact photo was rejected for these problems — this photo must get each of them right: ` +
+      `${verdict.issues.join('; ')}.`;
+  }
+  return { img: null, generations };
 }
 
 // ─── Pollinations (server-side, cached) ──────────────────────────────────────
@@ -463,9 +582,13 @@ export async function testGeminiImage(): Promise<{ ok: boolean; detail: string }
   if (!config.geminiEnabled) return { ok: false, detail: 'GEMINI_API_KEY is not set' };
   try {
     const img = await generateWithGemini('a single red apple on a white plate, simple food photography');
+    const paused = geminiPause();
+    if (!img && paused) return { ok: false, detail: `${paused.reason} — add funds at aistudio.google.com; generation resumes automatically` };
+    const route = geminiRouteFor();
+    const via = route ? ` via ${route.model} (${route.version})${route.model !== config.geminiImageModel ? ` — the configured model ${config.geminiImageModel} was refused` : ''}` : '';
     return img
-      ? { ok: true, detail: `ok — received ${img.mime}, ${img.buffer.byteLength.toLocaleString()} bytes` }
-      : { ok: false, detail: 'no image returned — see function logs for the Gemini error/status' };
+      ? { ok: true, detail: `ok — received ${img.mime}, ${img.buffer.byteLength.toLocaleString()} bytes${via}` }
+      : { ok: false, detail: 'no image returned — see function logs ("Gemini image request refused") for the status and message' };
   } catch (err) {
     return { ok: false, detail: String(err).slice(0, 200) };
   }
@@ -610,8 +733,8 @@ export async function resolveGeneratedImage(
   cacheKey: string,
   prompt: string,
   size: Size = DEFAULT_SIZE,
-  opts: { aspectRatio?: string; upgrade?: boolean } = {},
-): Promise<ImageEntry | null> {
+  opts: { aspectRatio?: string; upgrade?: boolean; check?: CheckSpec } = {},
+): Promise<(ImageEntry & { generations?: number }) | null> {
   try {
     await ensureTable();
     const hit = await getCached(cacheKey);
@@ -623,8 +746,11 @@ export async function resolveGeneratedImage(
     }
     try {
       if (config.geminiEnabled) {
-        const img = await generateWithGemini(prompt, { aspectRatio: opts.aspectRatio });
-        if (img) return await uploadAndCache(cacheKey, img, 'gemini', { replace: upgrading, maxWidth: WIDTH.hero, thumb: true });
+        const made = await generateChecked(prompt, { aspectRatio: opts.aspectRatio }, opts.check, { retryWithinMs: 18_000, strict: false });
+        if (made.img) {
+          const entry = await uploadAndCache(cacheKey, made.img, 'gemini', { replace: upgrading, maxWidth: WIDTH.hero, thumb: true });
+          return { ...entry, generations: made.generations };
+        }
         if (hit) {
           pauseUpgrades(); // the upgrade didn't work out — keep what we had
           return hit;
@@ -642,7 +768,8 @@ export async function resolveGeneratedImage(
   }
 }
 
-const KITCHEN_SET_KEY = 'kitchen-set:v1';
+// v2: the set no longer has cookware on the range (it leaked into every photo).
+const KITCHEN_SET_KEY = 'kitchen-set:v2';
 
 /**
  * The one reference photo every step image is matched to: the guide's kitchen,
@@ -673,10 +800,11 @@ export async function resolveKitchenSet(): Promise<string | null> {
  * Resolve one step photo.
  *
  * With Gemini: photographed against the shared kitchen-set reference (plus the
- * recipe's own hero for the plating shot, and the previous attempt when the
- * cook asked for a correction). If Gemini can't produce it, nothing is
- * returned and nothing is cached — a wrong picture teaches the wrong thing, so
- * the guide shows a retry instead of a stand-in.
+ * recipe's own hero for plating shots, and the previous attempt when the cook
+ * asked for a correction), then checked against `check.brief` by a vision
+ * model, with one corrected retry. A photo that can't be made — or can't be
+ * made right — is not returned and nothing is cached, so the guide shows a
+ * retry instead of a picture that teaches the wrong thing.
  *
  * Without a Gemini key the keyless Pollinations generator is all there is; its
  * images are cached as 'pollinations' and replaced once Gemini is configured.
@@ -691,19 +819,22 @@ export async function resolveStepImage(params: {
   previousUrl?: string | null;
   /** Generate even if this key is already cached (a new revision). */
   force?: boolean;
-}): Promise<ImageEntry | null> {
+  /** What the photo must show, for the vision check. */
+  check?: CheckSpec;
+}): Promise<{ entry: ImageEntry | null; generations: number; rejected?: string[] }> {
   try {
     await ensureTable();
     const hit = await getCached(params.cacheKey);
-    if (hit && !params.force && !isUpgradable(hit)) return hit;
+    if (hit && !params.force && !isUpgradable(hit)) return { entry: hit, generations: 0 };
 
     if (!(await acquireLease(params.cacheKey, 75))) {
-      return await awaitOther(params.cacheKey, (e) => !isUpgradable(e));
+      return { entry: await awaitOther(params.cacheKey, (e) => !isUpgradable(e)), generations: 0 };
     }
     try {
       if (!config.geminiEnabled) {
         const img = await generateFromPollinations(params.stepPrompt, { width: 768, height: 512 }, hashId(params.cacheKey));
-        return img ? await uploadAndCache(params.cacheKey, img, 'pollinations', { replace: !!hit, maxWidth: WIDTH.step }) : hit;
+        const entry = img ? await uploadAndCache(params.cacheKey, img, 'pollinations', { replace: !!hit, maxWidth: WIDTH.step }) : hit;
+        return { entry, generations: 0 };
       }
 
       const kinds: ('set' | 'dish' | 'previous')[] = [];
@@ -724,21 +855,23 @@ export async function resolveStepImage(params: {
       }
       await attach('previous', params.previousUrl);
 
-      const img = await generateWithGemini(params.stepPrompt + referenceLegend(kinds), {
-        references,
-        aspectRatio: '3:2',
-        model: config.geminiStepImageModel,
-      });
-      if (!img) {
-        if (hit) pauseUpgrades();
-        return hit && hit.provider === 'gemini' ? hit : null;
+      const made = await generateChecked(
+        params.stepPrompt + referenceLegend(kinds),
+        { references, aspectRatio: '3:2', model: config.geminiStepImageModel },
+        params.check,
+        { retryWithinMs: 26_000, strict: true },
+      );
+      if (!made.img) {
+        if (hit && !made.issues) pauseUpgrades();
+        return { entry: hit && hit.provider === 'gemini' ? hit : null, generations: made.generations, rejected: made.issues };
       }
-      return await uploadAndCache(params.cacheKey, img, 'gemini', { replace: !!hit, maxWidth: WIDTH.step });
+      const entry = await uploadAndCache(params.cacheKey, made.img, 'gemini', { replace: !!hit, maxWidth: WIDTH.step });
+      return { entry, generations: made.generations };
     } finally {
       await releaseLease(params.cacheKey);
     }
   } catch (err) {
     logger.warn({ err: String(err), cacheKey: params.cacheKey }, 'resolveStepImage failed');
-    return null;
+    return { entry: null, generations: 0 };
   }
 }
