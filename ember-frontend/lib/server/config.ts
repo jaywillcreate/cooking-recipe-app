@@ -93,6 +93,12 @@ export const config = {
   // GEMINI_IMAGE_MODEL — e.g. gemini-nano-banana-2.1 or gemini-3.1-flash-lite-image
   // for cheaper/faster output.
   geminiImageModel: process.env.GEMINI_IMAGE_MODEL ?? 'gemini-nano-banana-3',
+  // Step photos are most of the image bill (a dozen per recipe against one
+  // hero). Point this at a cheaper model to cut that without touching heroes;
+  // unset, steps use the model above.
+  get geminiStepImageModel(): string {
+    return process.env.GEMINI_STEP_IMAGE_MODEL || this.geminiImageModel;
+  },
   // Output resolution tier (1K | 2K | 4K | 8K — uppercase K). 1K is the cheapest
   // tier and already sharper than the hero slot needs.
   geminiImageSize: process.env.GEMINI_IMAGE_SIZE ?? '1K',
@@ -105,7 +111,7 @@ export const config = {
   // Per-user daily cap on Gemini image generations — a safety valve on spend
   // (billed per image in output tokens; check current pricing for the model
   // above). Cached images don't count against this.
-  geminiImageDailyLimit: parseInt(process.env.GEMINI_IMAGE_DAILY_LIMIT ?? '150', 10),
+  geminiImageDailyLimit: parseInt(process.env.GEMINI_IMAGE_DAILY_LIMIT ?? '60', 10),
 
   // Pollinations image fallback (used server-side, cached to Blob). Optional
   // token/referrer lift the anonymous per-IP rate limit — register at

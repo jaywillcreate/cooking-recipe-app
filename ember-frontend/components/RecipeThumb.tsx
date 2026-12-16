@@ -1,7 +1,7 @@
 'use client';
 import { useState } from 'react';
 import type { Recipe } from '@/lib/types';
-import { recipeImageUrl, gradientFor, foodEmoji } from '@/lib/tokens';
+import { recipeThumbUrl, gradientFor, foodEmoji } from '@/lib/tokens';
 
 /**
  * Recipe image with graceful fallback: shows the user's photo or a keyword
@@ -20,7 +20,7 @@ export function RecipeThumb({
   emojiSize?: number;
 }) {
   const [failed, setFailed] = useState(false);
-  const url = recipeImageUrl(recipe);
+  const url = recipeThumbUrl(recipe);
   return (
     <div
       style={{
@@ -42,6 +42,7 @@ export function RecipeThumb({
           src={url}
           alt={recipe.title}
           loading="lazy"
+          decoding="async"
           onError={() => setFailed(true)}
           style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
         />

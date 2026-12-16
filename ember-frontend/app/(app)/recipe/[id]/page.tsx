@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { recipeApi, cookbookApi, ApiError } from '@/lib/api';
+import { recipeApi, cookbookApi, imagesApi, ApiError } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { Collection, Recipe } from '@/lib/types';
 import { C, chipStyle, recipeImageUrl, scaleIngredient, BASE_SERVINGS } from '@/lib/tokens';
@@ -40,6 +40,24 @@ export default function RecipeDetailPage() {
   const [emailErr, setEmailErr] = useState<string | null>(null);
   const [servings, setServings] = useState(BASE_SERVINGS);
   const [showStepImages, setShowStepImages] = useState(false);
+  // The guide is planned once (one shot per step) before any step photo is
+  // requested, so every photo is made from the same plan.
+  const [guideReady, setGuideReady] = useState(false);
+  const guideRecipeId = showStepImages ? recipe?.id : undefined;
+  useEffect(() => {
+    if (!guideRecipeId) return;
+    let alive = true;
+    setGuideReady(false);
+    imagesApi
+      .prepareGuide(guideRecipeId)
+      .catch(() => undefined) // photos still work from the simpler prompts
+      .finally(() => {
+        if (alive) setGuideReady(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [guideRecipeId]);
   // Hero dish image: Gemini "Nano Banana" when configured, else Pollinations.
   const heroFallback = recipe ? recipeImageUrl({ ...recipe, photo: null }) : '';
   const { url: heroImageUrl, ready: heroReady } = useGeneratedImage(recipe?.id ?? '', heroFallback);
@@ -321,7 +339,7 @@ export default function RecipeDetailPage() {
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontSize: 14, lineHeight: 1.6, paddingTop: 3 }}>{s}</div>
-                      {showStepImages && <StepImage recipeId={recipe.id} cuisine={recipe.cuisine} index={i} text={s} title={recipe.title} anchorReady={heroReady} />}
+                      {showStepImages && <StepImage recipeId={recipe.id} index={i} text={s} anchorReady={heroReady && guideReady} />}
                     </div>
                   </div>
                 ))}

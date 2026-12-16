@@ -17,7 +17,7 @@ const nextConfig = {
   experimental: {
     // Native / heavy server-only packages must not be bundled by Next — keep
     // them external so they load from node_modules at runtime (required on Vercel).
-    serverComponentsExternalPackages: ['pg', '@node-rs/argon2', '@anthropic-ai/sdk', 'rss-parser'],
+    serverComponentsExternalPackages: ['pg', '@node-rs/argon2', '@anthropic-ai/sdk', 'rss-parser', 'sharp'],
   },
   // No `images.remotePatterns`: the app doesn't use next/image, and a wildcard
   // pattern would turn /_next/image into an open image proxy on our bill.

@@ -3,11 +3,10 @@ import { route, requireUser, readBody, json, notFound } from '@/lib/server/http'
 import { assertRateLimit } from '@/lib/server/services/rateLimit';
 import { getVisibleRecipe } from '@/lib/server/services/recipes';
 import { recordImageFeedback } from '@/lib/server/services/images';
+import { STEP_CACHE_VERSION } from '@/lib/tokens';
 import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
-
-const STEP_CACHE_VERSION = 'v4';
 
 const schema = z.object({
   recipeId: z.string().uuid(),

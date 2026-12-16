@@ -24,7 +24,8 @@ export interface PreferenceHints {
 export interface GenerateParams {
   // 'variant' = secondary calls of a multi-variation create; excluded from the
   // daily quota count so one create action costs one generation.
-  kind: 'create' | 'daily' | 'web' | 'variant';
+  // 'guide' = planning a recipe's visual-guide shots (not counted against the quota).
+  kind: 'create' | 'daily' | 'web' | 'variant' | 'guide';
   userId?: string | null;
   profile: ProfileForPrompt;
   params: Record<string, unknown>;
@@ -103,7 +104,7 @@ function parseRecipe(text: string, profile: ProfileForPrompt): GeneratedRecipe {
   return recipe;
 }
 
-function extractJson(text: string): unknown {
+export function extractJson(text: string): unknown {
   // Tolerate markdown fences and any preamble/afterword around the JSON object.
   const cleaned = text.replace(/```(?:json)?/gi, '');
   const match = cleaned.match(/\{[\s\S]*\}/);
@@ -112,7 +113,7 @@ function extractJson(text: string): unknown {
 }
 
 /** Core model call → JSON extract → validate → log, with one retry. */
-async function runGeneration<T>(
+export async function runGeneration<T>(
   prompt: string,
   input: GenerateParams,
   parse: (text: string) => T,

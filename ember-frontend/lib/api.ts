@@ -228,7 +228,10 @@ export const calendarApi = {
 
 export const recipeApi = {
   /** Personalized "Fresh from the kitchen" feed + live web finds. */
-  fresh: () => api<{ recipes: Recipe[]; web: WebRecipeLink[] }>('/api/recipes/fresh'),
+  fresh: (part?: 'recipes' | 'web') =>
+    api<{ recipes: Recipe[]; web: WebRecipeLink[] }>(`/api/recipes/fresh${part ? `?part=${part}` : ''}`),
+  /** How many recipes are in the cookbook — without downloading them. */
+  savedCount: () => api<{ count: number }>('/api/recipes?scope=saved&count=1'),
   list: (params: { scope?: string; q?: string; cuisine?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.scope) qs.set('scope', params.scope);
@@ -308,7 +311,7 @@ export const photoApi = {
     api<{ url: string }>('/api/photos', { body: { dataUrl, target } }),
 };
 
-export type ImageProvider = 'gemini' | 'pollinations' | 'user';
+export type ImageProvider = 'gemini' | 'pollinations' | 'user' | 'none';
 export interface StepFeedback {
   tags?: string[];
   note?: string;
@@ -316,14 +319,16 @@ export interface StepFeedback {
 export const imagesApi = {
   /** Resolve a recipe hero (no stepIndex) or method-step image. */
   generate: (recipeId: string, stepIndex?: number) =>
-    api<{ url: string; provider: ImageProvider; rev?: number }>('/api/images/generate', {
+    api<{ url: string | null; provider: ImageProvider; rev?: number }>('/api/images/generate', {
       body: stepIndex === undefined ? { recipeId } : { recipeId, stepIndex },
     }),
   /** Regenerate a step image applying the user's feedback; returns the improved image. */
   regenerateStep: (recipeId: string, stepIndex: number, feedback: StepFeedback) =>
-    api<{ url: string; provider: ImageProvider; rev?: number; capped?: boolean }>('/api/images/generate', {
+    api<{ url: string | null; provider: ImageProvider; rev?: number; capped?: boolean }>('/api/images/generate', {
       body: { recipeId, stepIndex, regenerate: true, feedback },
     }),
+  /** Plan the recipe's step photos (once per recipe) before requesting them. Never throws for a missing plan. */
+  prepareGuide: (recipeId: string) => api<{ planned: boolean; provider: ImageProvider }>('/api/images/guide', { body: { recipeId } }),
   /** Record 👍/👎 feedback (with optional issue tags) on a step image. */
   feedback: (recipeId: string, stepIndex: number, vote: 1 | -1, tags?: string[], note?: string) =>
     api<{ ok: boolean }>('/api/images/feedback', { body: { recipeId, stepIndex, vote, tags, note } }),

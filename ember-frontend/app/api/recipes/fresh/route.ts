@@ -19,7 +19,14 @@ export const GET = route(async (req: NextRequest) => {
   const cuisines = prof?.cuisines ?? [];
   const hints = await buildPreferenceHints(u.id);
 
+  // `part` lets the page load the catalogue (one query) without waiting on the
+  // live web finds (a round of RSS fetches on a cold cache), and vice versa.
+  const part = req.nextUrl.searchParams.get('part');
+  const wantRecipes = part !== 'web';
+  const wantWeb = part !== 'recipes';
+
   const [rows, web] = await Promise.all([
+    !wantRecipes ? Promise.resolve([]) :
     query<RecipeRow & { saved: boolean; ctags: string[]; user_photo: string | null }>(
       `SELECT r.*,
               EXISTS (SELECT 1 FROM saves s WHERE s.user_id = $1 AND s.recipe_id = r.id) AS saved,
@@ -37,7 +44,7 @@ export const GET = route(async (req: NextRequest) => {
     ),
     // 9 = one featured (2×2) + eight compact cards, a perfectly full Fresh
     // Sparks grid at 4 columns.
-    searchWebRecipes(cuisines, hints.liked, 9).catch(() => []),
+    wantWeb ? searchWebRecipes(cuisines, hints.liked, 9).catch(() => []) : Promise.resolve([]),
   ]);
 
   return json({
