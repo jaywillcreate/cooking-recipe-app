@@ -311,7 +311,7 @@ export const photoApi = {
     api<{ url: string }>('/api/photos', { body: { dataUrl, target } }),
 };
 
-export type ImageProvider = 'gemini' | 'pollinations' | 'user' | 'none';
+export type ImageProvider = 'gemini' | 'user' | 'none';
 export interface StepFeedback {
   tags?: string[];
   note?: string;

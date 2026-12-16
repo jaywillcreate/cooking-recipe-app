@@ -1,6 +1,7 @@
 import 'server-only';
 import { query } from '../db';
 import { logger } from '../logger';
+import { purgeRetiredImages } from './images';
 
 /**
  * Nightly housekeeping. Rate-limit buckets and dead refresh tokens otherwise
@@ -8,7 +9,7 @@ import { logger } from '../logger';
  * refresh-token lookup needs its index on databases created before it was in
  * schema.sql. Every statement is independent and idempotent.
  */
-export async function runMaintenance(): Promise<{ rateLimits: number; refreshTokens: number }> {
+export async function runMaintenance(): Promise<{ rateLimits: number; refreshTokens: number; retiredImages: number }> {
   const count = async (sql: string): Promise<number> => {
     try {
       return (await query(sql)).length;
@@ -24,5 +25,10 @@ export async function runMaintenance(): Promise<{ rateLimits: number; refreshTok
       WHERE expires_at < now() - interval '7 days' OR revoked_at < now() - interval '7 days' RETURNING 1`,
   );
   await count(`DELETE FROM email_verifications WHERE expires_at < now() RETURNING 1`);
-  return { rateLimits, refreshTokens };
+  // Images from the retired Pollinations fallback: removed from storage in batches.
+  const retiredImages = await purgeRetiredImages().catch((err) => {
+    logger.warn({ err: String(err) }, 'Retired-image purge failed');
+    return 0;
+  });
+  return { rateLimits, refreshTokens, retiredImages };
 }

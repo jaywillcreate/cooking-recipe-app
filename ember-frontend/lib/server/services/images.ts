@@ -5,7 +5,7 @@ import { query, queryOne } from '../db';
 import { config } from '../config';
 import { logger } from '../logger';
 import { hitRateLimit } from './rateLimit';
-import { pollinationsUrl, hashId, STEP_IMAGE_ISSUES } from '@/lib/tokens';
+import { STEP_IMAGE_ISSUES } from '@/lib/tokens';
 import { KITCHEN_SET_PROMPT, referenceLegend } from '@/lib/stepShots';
 import { checkImage, type CheckSpec } from './imageCheck';
 
@@ -13,13 +13,15 @@ import { checkImage, type CheckSpec } from './imageCheck';
  * Recipe & step imagery, resolved to a durable Vercel Blob URL and cached in
  * Postgres so each image is generated at most once and then served from the CDN.
  *
- * Providers, in order of preference:
- *   1. Gemini native image generation ("Nano Banana"; model set by
- *      config.geminiImageModel) — when GEMINI_API_KEY is set.
- *      Step images are generated image-to-image against the recipe's hero photo
- *      so the whole method reads as one consistent kitchen.
- *   2. Pollinations — fetched SERVER-SIDE (never from the visitor's browser,
- *      which its per-IP anonymous limit now throttles) with retry, and cached.
+ * The only generator is Gemini native image generation ("Nano Banana"; model
+ * set by config.geminiImageModel), used when GEMINI_API_KEY is set. Step images
+ * are photographed against a shared kitchen-set reference so a guide reads as
+ * one consistent shoot. There is no stand-in generator: when Gemini can't make
+ * an image, heroes show the tinted placeholder and steps offer a retry.
+ *
+ * Images from the retired Pollinations fallback are never served: they are
+ * ignored when read, overwritten when Gemini makes the image, and deleted from
+ * storage by the nightly maintenance job (purgeRetiredImages).
  *
  * Everything is generated server-side and stored in Blob, so the client never
  * talks to an image provider directly. Nothing here throws to the request path;
@@ -27,10 +29,8 @@ import { checkImage, type CheckSpec } from './imageCheck';
  */
 
 const GEMINI_TIMEOUT_MS = 40_000;
-const POLLINATIONS_TIMEOUT_MS = 35_000;
 const MAX_REFERENCE_BYTES = 5 * 1024 * 1024;
 const EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
-const DEFAULT_SIZE = { width: 600, height: 400 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -105,10 +105,6 @@ interface InlineImage {
 interface Generated {
   buffer: Buffer;
   mime: string;
-}
-interface Size {
-  width: number;
-  height: number;
 }
 
 // ─── Gemini (Nano Banana) ────────────────────────────────────────────────────
@@ -315,43 +311,6 @@ async function generateChecked(
   return { img: null, generations };
 }
 
-// ─── Pollinations (server-side, cached) ──────────────────────────────────────
-
-async function generateFromPollinations(prompt: string, size: Size, seed: number): Promise<Generated | null> {
-  let url = pollinationsUrl(prompt, size.width, size.height, seed);
-  if (config.pollinationsToken) url += `&token=${encodeURIComponent(config.pollinationsToken)}`;
-  if (config.pollinationsReferrer) url += `&referrer=${encodeURIComponent(config.pollinationsReferrer)}`;
-
-  // The anonymous tier allows very little concurrency per IP; retry 429s with backoff.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), POLLINATIONS_TIMEOUT_MS);
-    try {
-      const res = await fetch(url, {
-        signal: ctrl.signal,
-        headers: config.pollinationsReferrer ? { Referer: `https://${config.pollinationsReferrer}` } : {},
-      });
-      if (res.status === 429) {
-        await sleep(1200 * (attempt + 1));
-        continue;
-      }
-      const ct = (res.headers.get('content-type') || '').split(';')[0]!.trim();
-      if (!res.ok || !ct.startsWith('image/')) {
-        logger.warn({ status: res.status, ct }, 'Pollinations image request failed');
-        return null;
-      }
-      const buffer = Buffer.from(await res.arrayBuffer());
-      return { buffer, mime: EXT[ct] ? ct : 'image/jpeg' };
-    } catch (err) {
-      logger.warn({ err: String(err) }, 'Pollinations image generation errored');
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  return null;
-}
-
 // ─── Blob storage + cache ────────────────────────────────────────────────────
 
 async function fetchAsInline(url: string): Promise<InlineImage | null> {
@@ -373,7 +332,7 @@ async function fetchAsInline(url: string): Promise<InlineImage | null> {
 
 export interface ImageEntry {
   url: string;
-  /** Who actually made the image — 'gemini' or 'pollinations'. */
+  /** Who made the image ('gemini'). */
   provider: string;
 }
 
@@ -435,10 +394,12 @@ async function writeEntry(cacheKey: string, url: string, provider: string, repla
     );
     return { url, provider };
   }
-  // If two requests raced, the first winner's URL stays; ours is a harmless orphan.
+  // If two requests raced, the first winner's URL stays; ours is a harmless
+  // orphan. A retired (Pollinations) image under the key is always replaced.
   await query(
     `INSERT INTO generated_images (cache_key, url, provider) VALUES ($1, $2, $3)
-     ON CONFLICT (cache_key) DO NOTHING`,
+     ON CONFLICT (cache_key) DO UPDATE SET url = EXCLUDED.url, provider = EXCLUDED.provider, created_at = now()
+       WHERE generated_images.provider = '${RETIRED}'`,
     [cacheKey, url, provider],
   );
   return (await getCached(cacheKey)) ?? { url, provider };
@@ -467,8 +428,36 @@ async function uploadAndCache(
   return entry;
 }
 
+/** Provider name of the retired stand-in generator; its images are never served. */
+const RETIRED = 'pollinations';
+
 async function getCached(cacheKey: string): Promise<ImageEntry | null> {
-  return queryOne<ImageEntry>(`SELECT url, provider FROM generated_images WHERE cache_key = $1`, [cacheKey]);
+  return queryOne<ImageEntry>(
+    `SELECT url, provider FROM generated_images WHERE cache_key = $1 AND provider <> '${RETIRED}'`,
+    [cacheKey],
+  );
+}
+
+/**
+ * Delete images made by the retired Pollinations generator: their rows and
+ * the files in Blob storage. Batched; the nightly maintenance job calls it
+ * until none are left. Returns how many were removed.
+ */
+export async function purgeRetiredImages(limit = 300): Promise<number> {
+  await ensureTable();
+  const rows = await query<{ cache_key: string; url: string }>(
+    `SELECT cache_key, url FROM generated_images WHERE provider = '${RETIRED}' LIMIT $1`,
+    [limit],
+  );
+  if (!rows.length) return 0;
+  const urls = rows.map((r) => r.url).filter((u) => /\.blob\.vercel-storage\.com\//.test(u));
+  for (let i = 0; i < urls.length; i += 100) {
+    await del(urls.slice(i, i + 100), { token: blobToken() }).catch((err) =>
+      logger.warn({ err: String(err) }, 'Blob delete of retired images failed'),
+    );
+  }
+  await query(`DELETE FROM generated_images WHERE provider = '${RETIRED}' AND cache_key = ANY($1::text[])`, [rows.map((r) => r.cache_key)]);
+  return rows.length;
 }
 
 async function fetchImage(url: string): Promise<Generated | null> {
@@ -559,17 +548,6 @@ async function awaitOther(cacheKey: string, accept: (e: ImageEntry) => boolean, 
   }
   return getCached(cacheKey);
 }
-
-// When an upgrade attempt fails, stop trying for a while (per warm instance):
-// otherwise every view of a stand-in image waits on a generator that is down.
-let upgradesPausedUntil = 0;
-const pauseUpgrades = (): void => {
-  upgradesPausedUntil = Date.now() + 10 * 60 * 1000;
-};
-
-/** A cached stand-in that the real generator can now improve on. */
-const isUpgradable = (e: ImageEntry | null): boolean =>
-  !!e && e.provider !== 'gemini' && config.geminiEnabled && Date.now() >= upgradesPausedUntil;
 
 // ─── Public resolvers ────────────────────────────────────────────────────────
 
@@ -718,47 +696,29 @@ export async function peekCachedImage(cacheKey: string): Promise<ImageEntry | nu
   }
 }
 
-/** True when `entry` is missing, or is a stand-in Gemini could now replace. */
-export const needsGeneration = (entry: ImageEntry | null): boolean => !entry || isUpgradable(entry);
 
 /**
- * Resolve a durable text-to-image entry for `cacheKey` (recipe hero): cache hit →
- * Gemini → server-side Pollinations → null.
- *
- * `upgrade` re-makes a cached non-Gemini image when Gemini is available — used
- * on the signed-in recipe page so heroes made by the fallback improve as
- * they're viewed, without regenerating the whole catalogue at once.
+ * Resolve the hero image for `cacheKey`: cache hit, else one Gemini generation
+ * (checked against its brief). Null when Gemini isn't configured or can't make
+ * it — the caller shows the tinted placeholder.
  */
 export async function resolveGeneratedImage(
   cacheKey: string,
   prompt: string,
-  size: Size = DEFAULT_SIZE,
-  opts: { aspectRatio?: string; upgrade?: boolean; check?: CheckSpec } = {},
+  opts: { aspectRatio?: string; check?: CheckSpec } = {},
 ): Promise<(ImageEntry & { generations?: number }) | null> {
   try {
     await ensureTable();
     const hit = await getCached(cacheKey);
-    const upgrading = !!opts.upgrade && isUpgradable(hit);
-    if (hit && !upgrading) return hit;
+    if (hit) return hit;
+    if (!config.geminiEnabled) return null;
 
-    if (!(await acquireLease(cacheKey, 75))) {
-      return await awaitOther(cacheKey, (e) => !upgrading || e.provider === 'gemini');
-    }
+    if (!(await acquireLease(cacheKey, 75))) return await awaitOther(cacheKey, () => true);
     try {
-      if (config.geminiEnabled) {
-        const made = await generateChecked(prompt, { aspectRatio: opts.aspectRatio }, opts.check, { retryWithinMs: 18_000, strict: false });
-        if (made.img) {
-          const entry = await uploadAndCache(cacheKey, made.img, 'gemini', { replace: upgrading, maxWidth: WIDTH.hero, thumb: true });
-          return { ...entry, generations: made.generations };
-        }
-        if (hit) {
-          pauseUpgrades(); // the upgrade didn't work out — keep what we had
-          return hit;
-        }
-      }
-      const fallback = await generateFromPollinations(prompt, size, hashId(cacheKey));
-      if (!fallback) return null;
-      return await uploadAndCache(cacheKey, fallback, 'pollinations', { maxWidth: WIDTH.hero });
+      const made = await generateChecked(prompt, { aspectRatio: opts.aspectRatio }, opts.check, { retryWithinMs: 18_000, strict: false });
+      if (!made.img) return null;
+      const entry = await uploadAndCache(cacheKey, made.img, 'gemini', { maxWidth: WIDTH.hero, thumb: true });
+      return { ...entry, generations: made.generations };
     } finally {
       await releaseLease(cacheKey);
     }
@@ -806,8 +766,7 @@ export async function resolveKitchenSet(): Promise<string | null> {
  * made right — is not returned and nothing is cached, so the guide shows a
  * retry instead of a picture that teaches the wrong thing.
  *
- * Without a Gemini key the keyless Pollinations generator is all there is; its
- * images are cached as 'pollinations' and replaced once Gemini is configured.
+ * Without a Gemini key there is no generator, and nothing is returned.
  */
 export async function resolveStepImage(params: {
   cacheKey: string;
@@ -825,17 +784,13 @@ export async function resolveStepImage(params: {
   try {
     await ensureTable();
     const hit = await getCached(params.cacheKey);
-    if (hit && !params.force && !isUpgradable(hit)) return { entry: hit, generations: 0 };
+    if (hit && !params.force) return { entry: hit, generations: 0 };
 
     if (!(await acquireLease(params.cacheKey, 75))) {
-      return { entry: await awaitOther(params.cacheKey, (e) => !isUpgradable(e)), generations: 0 };
+      return { entry: await awaitOther(params.cacheKey, () => true), generations: 0 };
     }
     try {
-      if (!config.geminiEnabled) {
-        const img = await generateFromPollinations(params.stepPrompt, { width: 768, height: 512 }, hashId(params.cacheKey));
-        const entry = img ? await uploadAndCache(params.cacheKey, img, 'pollinations', { replace: !!hit, maxWidth: WIDTH.step }) : hit;
-        return { entry, generations: 0 };
-      }
+      if (!config.geminiEnabled) return { entry: hit, generations: 0 };
 
       const kinds: ('set' | 'dish' | 'previous')[] = [];
       const references: InlineImage[] = [];
@@ -861,10 +816,7 @@ export async function resolveStepImage(params: {
         params.check,
         { retryWithinMs: 26_000, strict: true },
       );
-      if (!made.img) {
-        if (hit && !made.issues) pauseUpgrades();
-        return { entry: hit && hit.provider === 'gemini' ? hit : null, generations: made.generations, rejected: made.issues };
-      }
+      if (!made.img) return { entry: hit, generations: made.generations, rejected: made.issues };
       const entry = await uploadAndCache(params.cacheKey, made.img, 'gemini', { replace: !!hit, maxWidth: WIDTH.step });
       return { entry, generations: made.generations };
     } finally {

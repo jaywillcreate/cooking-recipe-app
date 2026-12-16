@@ -34,7 +34,7 @@ export const POST = route(async (req: NextRequest) => {
   if (!recipe) throw notFound('Recipe not found');
 
   // Neither part is worth paying for when the photos won't come from Gemini.
-  if (!config.geminiEnabled) return json({ part, ok: false, provider: 'pollinations' });
+  if (!config.geminiEnabled) return json({ part, ok: false, provider: 'none' });
 
   if (part === 'set') {
     return json({ part, ok: !!(await resolveKitchenSet()), provider: 'gemini' });
