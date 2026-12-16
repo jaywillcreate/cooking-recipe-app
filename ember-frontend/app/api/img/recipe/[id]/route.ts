@@ -5,9 +5,10 @@ import { assertRateLimit } from '@/lib/server/services/rateLimit';
 import { peekCachedImage, resolveGeneratedImage, optimizeStored, thumbFor, socialImageFor, type ImageEntry } from '@/lib/server/services/images';
 import { clientIp } from '@/lib/server/http';
 import { recipeImagePrompt, hashId, accentFor, HERO_CACHE_VERSION } from '@/lib/tokens';
+import { heroBrief } from '@/lib/stepShots';
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 45;
+export const maxDuration = 60; // generation + photo check (+ one corrected retry)
 
 /**
  * Public image proxy for a recipe's dish photo. Browsers hit THIS (same-origin,
@@ -48,7 +49,10 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
 
     // Cache miss → generate once (rate-limited per IP as a spend/abuse guard).
     await assertRateLimit(`imgproxy:${clientIp(req)}`, 120, 3600, 'Image rate limit');
-    const entry = await resolveGeneratedImage(cacheKey, recipeImagePrompt(recipe.title, recipe.cuisine, recipe.description), size, { aspectRatio: '16:9' });
+    const entry = await resolveGeneratedImage(cacheKey, recipeImagePrompt(recipe.title, recipe.cuisine, recipe.description), size, {
+      aspectRatio: '16:9',
+      check: { kind: 'hero', brief: heroBrief(recipe.title, recipe.cuisine, recipe.description) },
+    });
     if (!entry) return placeholder(recipe.cuisine, size);
     return redirectToImage(await variant(entry));
   } catch {

@@ -18,7 +18,7 @@ test('a planned shot becomes a complete, positive brief', () => {
   const p = shotPrompt(sear);
   assert.match(p, /45-degree/);
   assert.match(p, /skin-side down/);
-  assert.match(p, /12-inch cast-iron skillet sits squarely on a lit burner/);
+  assert.match(p, /12-inch cast-iron skillet sits squarely on one lit burner/);
   assert.match(p, /single adult hand and forearm .* holding a fish spatula/);
   assert.ok(p.includes(KITCHEN_SET));
   assert.match(p, /only foods on the counter/);
@@ -68,4 +68,30 @@ test('step prompts leave the dish name out; the hero prompt describes the plate'
   assert.doesNotMatch(step, /Snapper|Ají/);
   const hero = recipeImagePrompt('Seared Snapper', 'Peruvian', 'Golden-seared snapper with sweet potato mash and charred corn.');
   assert.match(hero, /What is on the plate: Golden-seared snapper with sweet potato mash and charred corn\./);
+});
+
+import { shotBrief, heroBrief, checkPrompt } from '../lib/stepShots';
+
+test('a plated shot carries the finished plate into both the prompt and the brief', () => {
+  const plate: StepShot = { ...sear, heat: 'none', hands: 'none', tool: '', vessel: '2 wide matte white plates', camera: 'three-quarter', plated: true,
+    visible: ['2 seared corvina fillets', 'ají amarillo cream'], dish: 'Two plates, each with one fillet on a pool of ají cream, charred corn alongside, salsa criolla on top.' };
+  assert.match(shotPrompt(plate), /The finished plate, exactly as the recipe serves it: Two plates, each with one fillet/);
+  assert.match(shotPrompt(plate), /in exactly these quantities: 2 seared corvina fillets/);
+  const b = shotBrief(plate);
+  assert.match(b, /Vessel: 2 wide matte white plates — off the heat/);
+  assert.match(b, /Foods in frame, exact quantities: 2 seared corvina fillets/);
+  assert.match(b, /Finished plate: Two plates/);
+  // A prep shot never carries the dish, even if one is set.
+  assert.doesNotMatch(shotPrompt({ ...sear, dish: 'x plate' }), /finished plate/i);
+});
+
+test('the photo check fails only on listed, concrete problems and asks for JSON', () => {
+  const step = checkPrompt('step', shotBrief(sear));
+  assert.match(step, /BRIEF\nMoment: Four seasoned snapper fillets/);
+  assert.match(step, /Quantities: a food in the brief shown in a clearly different number/);
+  assert.match(step, /When in doubt about a small detail, pass\./);
+  assert.match(step, /"pass":true\|false/);
+  const hero = checkPrompt('hero', heroBrief('Seared Corvina', 'Peruvian', 'Corvina on ají cream with corn.'));
+  assert.match(hero, /Any person, face, hand or arm in the frame/);
+  assert.match(hero, /What should be on the plate: Corvina on ají cream with corn\./);
 });

@@ -16,8 +16,8 @@ import {
 } from '@/lib/server/services/images';
 import { getShotList } from '@/lib/server/services/visualGuide';
 import { config } from '@/lib/server/config';
-import { recipeImagePrompt, stepImagePrompt, pollinationsUrl, hashId, HERO_CACHE_VERSION, STEP_CACHE_VERSION } from '@/lib/tokens';
-import { shotPrompt } from '@/lib/stepShots';
+import { recipeImagePrompt, stepImagePrompt, analyzeStep, pollinationsUrl, hashId, HERO_CACHE_VERSION, STEP_CACHE_VERSION } from '@/lib/tokens';
+import { shotPrompt, shotBrief, heroBrief } from '@/lib/stepShots';
 import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
@@ -50,8 +50,9 @@ async function spendGuard(u: AuthedUser): Promise<void> {
     throw tooMany(`You've reached today's limit of ${config.geminiImageDailyLimit} new photos — existing ones still show, and the limit resets within 24 hours.`);
   }
 }
-const countMade = (u: AuthedUser, provider: string | undefined): Promise<unknown> =>
-  provider === 'gemini' ? hitRateLimit(madeBucket(u.id), 86_400).catch(() => undefined) : Promise.resolve();
+// Every Gemini generation is billed — including a photo the checker rejected.
+const countMade = (u: AuthedUser, generations: number): Promise<unknown> =>
+  generations > 0 ? hitRateLimit(madeBucket(u.id), 86_400, generations).catch(() => undefined) : Promise.resolve();
 
 /**
  * Resolve a durable image URL for a recipe's hero dish or a single method step.
@@ -87,9 +88,15 @@ export const POST = route(async (req: NextRequest) => {
     } else {
       await spendGuard(u);
     }
-    const entry = await resolveGeneratedImage(anchorCacheKey, anchorPrompt, { width: 1024, height: 576 }, { aspectRatio: '16:9', upgrade: true });
-    if (entry && entry.url !== cached?.url) await countMade(u, entry.provider);
-    return json(entry ?? { url: `/api/img/recipe/${recipeId}`, provider: 'pollinations' });
+    const entry = await resolveGeneratedImage(anchorCacheKey, anchorPrompt, { width: 1024, height: 576 }, {
+      aspectRatio: '16:9',
+      upgrade: true,
+      check: { kind: 'hero', brief: heroBrief(recipe.title, recipe.cuisine, recipe.description), userId: u.id },
+    });
+    await countMade(u, entry?.generations ?? 0);
+    if (!entry) return json({ url: `/api/img/recipe/${recipeId}`, provider: 'pollinations' });
+    const { generations: _g, ...served } = entry;
+    return json(served);
   }
 
   // ── Method step (supports feedback-driven regeneration) ─────────────────────
@@ -99,7 +106,12 @@ export const POST = route(async (req: NextRequest) => {
   // The planned shot for this step, when the guide has been prepared
   // (POST /api/images/guide); otherwise the keyword heuristic.
   const shot = (await getShotList(recipe))?.[stepIndex] ?? null;
-  const basePrompt = shot ? shotPrompt(shot) : stepImagePrompt(recipe.cuisine, stepText);
+  // Without a plan, a plating step still has to show THIS recipe's dish, not
+  // whatever the step's few words suggest ("finish with cilantro and lime").
+  const plated = shot?.plated ?? analyzeStep(stepText).plated;
+  const dishLine = !shot && plated && recipe.description ? ` The finished dish being plated: ${recipe.description}` : '';
+  const basePrompt = shot ? shotPrompt(shot) : stepImagePrompt(recipe.cuisine, stepText) + dishLine;
+  const brief = shot ? shotBrief(shot) : `Step: ${stepText}${dishLine ? `\nFinished plate: ${recipe.description}` : ''}`;
 
   const baseKey = `step:${recipeId}:${stepIndex}:${STEP_CACHE_VERSION}`;
   // Catalogue recipes are shared by everyone, so one person's "regenerate with
@@ -150,18 +162,18 @@ export const POST = route(async (req: NextRequest) => {
   await spendGuard(u);
   // A correction edits the previous attempt rather than starting from nothing.
   const previous = rev > 0 ? await peekCachedImage(keyFor(rev - 1)) : null;
-  const entry = await resolveStepImage({
+  const made = await resolveStepImage({
     cacheKey: effectiveKey,
     stepPrompt,
     heroCacheKey: anchorCacheKey,
-    plated: shot?.plated ?? false,
+    plated,
     previousUrl: previous?.provider === 'gemini' ? previous.url : null,
     force: !!regenerate,
+    check: { kind: 'step', brief: rev > 0 && correction ? `${brief}\nCorrections the cook asked for: ${correction}` : brief, userId: u.id },
   });
-  if (entry) {
-    await countMade(u, entry.provider);
-    return json({ ...entry, rev });
-  }
+  await countMade(u, made.generations);
+  const entry = made.entry;
+  if (entry) return json({ ...entry, rev });
   const direct = lastResort(effectiveKey);
   return json({ url: direct, provider: direct ? 'pollinations' : 'none', rev });
 });

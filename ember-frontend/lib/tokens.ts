@@ -362,7 +362,7 @@ export function stepImagePrompt(cuisine: string, stepText: string, _title?: stri
   const dish = ` from a ${cuisine} recipe`;
   const a = analyzeStep(clean);
   return [
-    `Photorealistic ${a.angle} instructional cooking photo showing exactly this one step${dish}: "${clean}". Show only the foods this step itself mentions, in the state they would be in at this point.`,
+    `Photorealistic ${a.angle} instructional cooking photo showing exactly this one step${dish}: "${clean}". Show only the foods this step itself mentions, in the state they would be in at this point and in exactly the numbers the step gives (two fillets means two).`,
     `Show: ${a.scene}.`,
     a.motion ? `Capture an authentic mid-action moment: ${a.motion}.` : '',
     `Cooking realism (must obey): a pan or pot that is actively cooking sits directly on a lit stovetop burner; food that is being prepped, seasoned, rested or plated is on the counter, away from the heat; ingredients being added are clearly going INTO the correct pan, pot or bowl (not beside it); the cooking technique shown must be culinarily correct for this step; include only the ingredients and utensils this exact step needs; utensils must match the task (knife for cutting, whisk/spoon for mixing, tongs or spatula at the pan).`,

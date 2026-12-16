@@ -82,6 +82,13 @@ export const config = {
   get anthropicGuideModel(): string {
     return process.env.ANTHROPIC_GUIDE_MODEL || this.anthropicModel;
   },
+  // Every generated photo is checked against its brief by a vision model
+  // before it is shown (IMAGE_CHECK=off to disable). The check model must
+  // accept images; unset, it is the guide model.
+  imageCheckEnabled: process.env.IMAGE_CHECK !== 'off',
+  get imageCheckModel(): string {
+    return process.env.IMAGE_CHECK_MODEL || this.anthropicGuideModel;
+  },
   // Recipes with detailed method steps (temps, doneness cues, tips) need more
   // room than the original 2500 — a truncated response = unparseable JSON.
   anthropicMaxTokens: parseInt(process.env.ANTHROPIC_MAX_TOKENS ?? '4000', 10),
