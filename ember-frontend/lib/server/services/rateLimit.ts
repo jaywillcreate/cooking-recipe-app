@@ -30,3 +30,9 @@ export async function assertRateLimit(
   const count = await hitRateLimit(bucket, windowSeconds, amount);
   if (count > limit) throw tooMany(message ?? 'Too many requests — try again shortly.');
 }
+
+/** Current count in a bucket's live window, without adding to it. */
+export async function peekRateLimit(bucket: string): Promise<number> {
+  const row = await queryOne<{ count: number }>(`SELECT count FROM rate_limits WHERE bucket = $1 AND reset_at > now()`, [bucket]);
+  return row?.count ?? 0;
+}

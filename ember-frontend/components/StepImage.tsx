@@ -44,7 +44,7 @@ export function StepImage({ recipeId, index, text, anchorReady = true }: {
     return () => io.disconnect();
   }, [near]);
 
-  const { url: hookUrl, ready, empty, retry } = useGeneratedImage(recipeId, '', { stepIndex: index, enabled: anchorReady && near });
+  const { url: hookUrl, ready, empty, reason, retry } = useGeneratedImage(recipeId, '', { stepIndex: index, enabled: anchorReady && near });
 
   const [manualUrl, setManualUrl] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -63,7 +63,7 @@ export function StepImage({ recipeId, index, text, anchorReady = true }: {
   if (failed || (ready && empty && !manualUrl)) {
     return (
       <div style={{ marginTop: 12, maxWidth: 420, padding: '10px 14px', borderRadius: 12, border: `1px dashed ${C.line22}`, fontSize: 12.5, color: C.muted65, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-        <span>Couldn&apos;t make the photo for step {index + 1}.</span>
+        <span>{reason ?? `Couldn't make the photo for step ${index + 1}.`}</span>
         <button type="button" onClick={() => { setFailed(false); setLoaded(false); setManualUrl(null); retry(); }} style={{ fontFamily: 'inherit', fontSize: 12, fontWeight: 700, cursor: 'pointer', padding: '5px 12px', borderRadius: 999, border: `1.5px solid ${C.line22}`, background: 'transparent', color: C.ink }}>
           Try again
         </button>

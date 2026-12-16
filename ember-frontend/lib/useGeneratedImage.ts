@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { imagesApi } from './api';
+import { imagesApi, ApiError } from './api';
 
 interface Opts {
   stepIndex?: number;
@@ -44,18 +44,20 @@ export function useGeneratedImage(
   recipeId: string,
   fallbackUrl: string,
   opts: Opts = {},
-): { url: string; ready: boolean; empty: boolean; retry: () => void } {
+): { url: string; ready: boolean; empty: boolean; reason: string | null; retry: () => void } {
   const { stepIndex, enabled = true } = opts;
   const isStep = stepIndex !== undefined;
   const [url, setUrl] = useState(fallbackUrl);
   const [ready, setReady] = useState(false);
   const [empty, setEmpty] = useState(false);
+  const [reason, setReason] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
     setReady(false);
     setEmpty(false);
+    setReason(null);
     setUrl(fallbackUrl);
     if (!recipeId || !enabled) return;
 
@@ -67,9 +69,12 @@ export function useGeneratedImage(
         if (!alive) return;
         if (r?.url) setUrl(r.url);
         else if (isStep) setEmpty(true);
-      } catch {
+      } catch (err) {
         // Hero keeps its fallback; a step has nothing to fall back to.
-        if (alive && isStep) setEmpty(true);
+        if (alive && isStep) {
+          setEmpty(true);
+          if (err instanceof ApiError && err.status === 429) setReason(err.message);
+        }
       } finally {
         if (isStep) release();
         if (alive) setReady(true);
@@ -81,5 +86,5 @@ export function useGeneratedImage(
     };
   }, [recipeId, stepIndex, isStep, fallbackUrl, enabled, attempt]);
 
-  return { url, ready, empty, retry: () => setAttempt((n) => n + 1) };
+  return { url, ready, empty, reason, retry: () => setAttempt((n) => n + 1) };
 }

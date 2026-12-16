@@ -48,12 +48,11 @@ export default function RecipeDetailPage() {
     if (!guideRecipeId) return;
     let alive = true;
     setGuideReady(false);
-    imagesApi
-      .prepareGuide(guideRecipeId)
-      .catch(() => undefined) // photos still work from the simpler prompts
-      .finally(() => {
-        if (alive) setGuideReady(true);
-      });
+    // The shot plan and the shared kitchen reference are prepared side by
+    // side; if either can't be, the photos are simply made without it.
+    void Promise.allSettled([imagesApi.prepareGuide(guideRecipeId, 'plan'), imagesApi.prepareGuide(guideRecipeId, 'set')]).then(() => {
+      if (alive) setGuideReady(true);
+    });
     return () => {
       alive = false;
     };

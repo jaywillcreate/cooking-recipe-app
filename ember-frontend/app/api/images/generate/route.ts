@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { route, requireUser, readBody, json, notFound } from '@/lib/server/http';
-import { assertRateLimit } from '@/lib/server/services/rateLimit';
+import { route, requireUser, readBody, json, notFound, tooMany, type AuthedUser } from '@/lib/server/http';
+import { assertRateLimit, hitRateLimit, peekRateLimit } from '@/lib/server/services/rateLimit';
 import { getVisibleRecipe } from '@/lib/server/services/recipes';
 import {
   peekCachedImage,
@@ -39,10 +39,19 @@ const schema = z.object({
     .optional(),
 });
 
-const spendGuard = (userId: string): Promise<void> =>
-  config.geminiEnabled
-    ? assertRateLimit(`img:day:${userId}`, config.geminiImageDailyLimit, 86_400, 'Daily image-generation limit reached.')
-    : Promise.resolve();
+// Daily per-user cap on photos Gemini actually made. It counts results, not
+// requests: a failed or cached image costs nothing and shouldn't use up the
+// allowance. Admin accounts are exempt so the site can always be checked.
+const madeBucket = (userId: string): string => `img:made:${userId}`;
+
+async function spendGuard(u: AuthedUser): Promise<void> {
+  if (!config.geminiEnabled || u.role === 'admin') return;
+  if ((await peekRateLimit(madeBucket(u.id))) >= config.geminiImageDailyLimit) {
+    throw tooMany(`You've reached today's limit of ${config.geminiImageDailyLimit} new photos — existing ones still show, and the limit resets within 24 hours.`);
+  }
+}
+const countMade = (u: AuthedUser, provider: string | undefined): Promise<unknown> =>
+  provider === 'gemini' ? hitRateLimit(madeBucket(u.id), 86_400).catch(() => undefined) : Promise.resolve();
 
 /**
  * Resolve a durable image URL for a recipe's hero dish or a single method step.
@@ -71,8 +80,15 @@ export const POST = route(async (req: NextRequest) => {
     // A hero made by the fallback generator is upgraded here, one viewed
     // recipe at a time, once Gemini is available.
     if (cached && !needsGeneration(cached)) return json(await optimizeStored(anchorCacheKey, cached));
-    await spendGuard(u.id);
+    // Over the daily cap: keep showing the image we have rather than erroring.
+    if (cached) {
+      const capped = await spendGuard(u).then(() => false, () => true);
+      if (capped) return json(cached);
+    } else {
+      await spendGuard(u);
+    }
     const entry = await resolveGeneratedImage(anchorCacheKey, anchorPrompt, { width: 1024, height: 576 }, { aspectRatio: '16:9', upgrade: true });
+    if (entry && entry.url !== cached?.url) await countMade(u, entry.provider);
     return json(entry ?? { url: `/api/img/recipe/${recipeId}`, provider: 'pollinations' });
   }
 
@@ -100,7 +116,8 @@ export const POST = route(async (req: NextRequest) => {
   // planned shot as soon as one exists instead of being served forever.
   const planPart = shot ? '' : ':h';
 
-  let { rev, correction } = await getImageRevision(revKey);
+  // A failed lookup here must not take the photo down with it.
+  let { rev, correction } = await getImageRevision(revKey).catch(() => ({ rev: 0, correction: null as string | null }));
   const keyFor = (r: number): string => (r > 0 ? `${revKey}${planPart}#r${r}` : `${baseKey}${planPart}`);
 
   // Without Gemini the only generator is Pollinations; if even its server-side
@@ -130,7 +147,7 @@ export const POST = route(async (req: NextRequest) => {
   const cached = regenerate ? null : await peekCachedImage(effectiveKey);
   if (cached && !needsGeneration(cached)) return json({ ...cached, rev });
 
-  await spendGuard(u.id);
+  await spendGuard(u);
   // A correction edits the previous attempt rather than starting from nothing.
   const previous = rev > 0 ? await peekCachedImage(keyFor(rev - 1)) : null;
   const entry = await resolveStepImage({
@@ -141,7 +158,10 @@ export const POST = route(async (req: NextRequest) => {
     previousUrl: previous?.provider === 'gemini' ? previous.url : null,
     force: !!regenerate,
   });
-  if (entry) return json({ ...entry, rev });
+  if (entry) {
+    await countMade(u, entry.provider);
+    return json({ ...entry, rev });
+  }
   const direct = lastResort(effectiveKey);
   return json({ url: direct, provider: direct ? 'pollinations' : 'none', rev });
 });
