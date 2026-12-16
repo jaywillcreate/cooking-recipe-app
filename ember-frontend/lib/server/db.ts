@@ -14,7 +14,7 @@ export function getPool(): Pool {
   if (!g._emberPool) {
     g._emberPool = new Pool({
       connectionString: stripSslMode(config.databaseUrl),
-      ssl: config.pgSsl ? { rejectUnauthorized: false } : undefined,
+      ssl: config.pgSsl ? { rejectUnauthorized: config.pgSslVerify } : undefined,
       max: 5,
       idleTimeoutMillis: 10_000,
       connectionTimeoutMillis: 10_000,

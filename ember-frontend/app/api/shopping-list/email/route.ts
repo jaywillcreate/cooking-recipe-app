@@ -1,9 +1,10 @@
 import { z } from 'zod';
-import { route, requireUser, readBody, json, badRequest } from '@/lib/server/http';
+import { route, requireUser, readBody, json, badRequest, clientIp } from '@/lib/server/http';
 import { queryOne } from '@/lib/server/db';
 import { assertRateLimit } from '@/lib/server/services/rateLimit';
 import { sendEmail, renderShoppingListEmail, emailConfigured } from '@/lib/server/services/email';
 import { logger } from '@/lib/server/logger';
+import { assertMaySendEmail } from '@/lib/server/services/emailVerification';
 import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
@@ -20,7 +21,7 @@ const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 /** Email a shopping list — to yourself by default, or up to 5 people. */
 export const POST = route(async (req: NextRequest) => {
   const u = requireUser(req);
-  await assertRateLimit(`email:${u.id}`, 20, 86400, 'Daily email limit reached. Try again tomorrow.');
+  await assertMaySendEmail(u.id);
 
   const { title, items, to } = await readBody(req, schema);
   const me = await queryOne<{ email: string }>(`SELECT email FROM users WHERE id = $1`, [u.id]);
@@ -32,6 +33,9 @@ export const POST = route(async (req: NextRequest) => {
   if (recipients.length > 5) throw badRequest('You can email up to 5 people at once.');
   const invalid = recipients.filter((e) => !EMAIL_RE.test(e));
   if (invalid.length) throw badRequest(`Not a valid email: ${invalid[0]}`);
+
+  await assertRateLimit(`email:${u.id}`, 20, 86400, 'Daily email limit reached. Try again tomorrow.', recipients.length);
+  await assertRateLimit(`email:ip:${clientIp(req)}`, 60, 86400, 'Daily email limit reached. Try again tomorrow.', recipients.length);
 
   const mail = renderShoppingListEmail(title, items);
   let sent = 0;

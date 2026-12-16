@@ -45,6 +45,22 @@ const matches = (want: string, got: string): boolean => got === want || got.star
 const FORM_WORDS =
   /\b(powder|powdered|dehydrated|freeze[- ]dried|dried|vinegar|juice|concentrate|extract|syrup|canned|frozen|sauce|soup|smoked|salted|sweetened|condensed|evaporated|pickled|candied|bouillon|creamed)\b/gi;
 
+/**
+ * Words that describe a food's form, cut or colour without naming it. A
+ * candidate that shares ONLY these with the ingredient is a different food:
+ * "ground cumin" is not "Emu, ground", "ají amarillo paste" is not "Nuts,
+ * almond paste", "sesame oil" is not "Oil, olive". They still count towards
+ * coverage — "tomato paste" should prefer the paste — but at least one word
+ * that actually names the food has to match too.
+ */
+const DESCRIPTORS = new Set([
+  'ground', 'paste', 'powder', 'powdered', 'sauce', 'dried', 'dry', 'chopped', 'sliced', 'diced', 'minced', 'crushed',
+  'cooked', 'roasted', 'toasted', 'smoked', 'canned', 'frozen', 'juice', 'oil', 'flour', 'butter', 'cheese', 'stock',
+  'broth', 'extract', 'syrup', 'vinegar', 'leaves', 'leaf', 'flakes', 'fillet', 'fillets', 'breast', 'thigh', 'leg',
+  'wing', 'loin', 'steak', 'chop', 'sweet', 'hot', 'green', 'red', 'white', 'black', 'yellow', 'baby', 'wild',
+  'light', 'dark', 'extra', 'virgin', 'unsalted', 'salted', 'boneless', 'skinless', 'seed', 'seeds',
+]);
+
 /** Form words present in the description but absent from what was asked for. */
 function formMismatch(term: string, description: string): number {
   const asked = term.toLowerCase();
@@ -80,7 +96,12 @@ export function rank(term: string, hit: SearchHit): number {
   const got = tokens(hit.description);
   if (want.length === 0 || got.length === 0) return 0;
 
-  const found = want.map((w) => got.findIndex((g) => matches(w, g))).filter((i) => i >= 0);
+  const hits = want.map((w) => ({ w, i: got.findIndex((g) => matches(w, g)) })).filter((h) => h.i >= 0);
+  // When the ingredient has a word that names the food, a candidate has to
+  // match one of those — sharing only "ground" or "paste" doesn't count.
+  const naming = want.filter((w) => !DESCRIPTORS.has(w));
+  if (naming.length > 0 && !hits.some((h) => !DESCRIPTORS.has(h.w))) return 0;
+  const found = hits.map((h) => h.i);
   const coverage = found.length / want.length;
   const precision = found.length / got.length;
 

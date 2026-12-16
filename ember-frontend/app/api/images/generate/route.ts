@@ -35,7 +35,7 @@ const schema = z.object({
   feedback: z
     .object({
       tags: z.array(z.string().max(40)).max(8).optional(),
-      note: z.string().max(500).optional(),
+      note: z.string().max(300).optional(),
     })
     .optional(),
 });
@@ -74,6 +74,10 @@ export const POST = route(async (req: NextRequest) => {
   if (!stepText) throw notFound('Step not found');
 
   const baseKey = `step:${recipeId}:${stepIndex}:${STEP_CACHE_VERSION}`;
+  // Catalogue recipes are shared by everyone, so one person's "regenerate with
+  // this note" must not repaint the image every other cook sees: revisions of
+  // a shared recipe's steps are kept per user. Your own recipes keep one chain.
+  const revKey = recipe.owner_id ? baseKey : `${baseKey}:u:${u.id}`;
   const basePrompt = stepImagePrompt(recipe.cuisine, stepText, recipe.title);
 
   // Fold recurring site-wide feedback into every step generation, and into the
@@ -82,22 +86,23 @@ export const POST = route(async (req: NextRequest) => {
   const groundedBase = global.text ? `${basePrompt} ${global.text}` : basePrompt;
   const sigPart = global.sig ? `:g${global.sig}` : '';
 
-  let { rev, correction } = await getImageRevision(baseKey);
+  let { rev, correction } = await getImageRevision(revKey);
+  const keyFor = (r: number): string => (r > 0 ? `${revKey}${sigPart}#r${r}` : `${baseKey}${sigPart}`);
 
   if (regenerate) {
     // Serve the current best once the revision cap is hit, rather than spend more.
     if (rev >= MAX_REVISIONS) {
-      const eff = `${baseKey}${sigPart}${rev > 0 ? `#r${rev}` : ''}`;
+      const eff = keyFor(rev);
       const cur = await peekCachedImage(eff);
       return json({ url: cur ?? pollinationsUrl(groundedBase, 512, 340, hashId(eff)), provider: 'gemini', rev, capped: true });
     }
     correction = buildCorrection(feedback?.tags ?? [], feedback?.note, correction);
     rev += 1;
-    await bumpImageRevision(baseKey, rev, correction);
+    await bumpImageRevision(revKey, rev, correction);
     await recordImageFeedback({ baseKey, recipeId, stepIndex, userId: u.id, vote: -1, tags: feedback?.tags ?? [], note: feedback?.note ?? null });
   }
 
-  const effectiveKey = `${baseKey}${sigPart}${rev > 0 ? `#r${rev}` : ''}`;
+  const effectiveKey = keyFor(rev);
   const stepPrompt =
     rev > 0 && correction
       ? `${groundedBase}\n\nCORRECTIONS FROM USER FEEDBACK — fix these specific problems and keep everything else consistent: ${correction}.`

@@ -14,7 +14,45 @@ interface Props {
   onUploaded: (url: string) => void;
 }
 
-const MAX = 6 * 1024 * 1024;
+// Originals up to 15 MB are accepted — they're downsized in the browser before
+// upload, because the server can only receive ~3 MB of image per request.
+const MAX = 15 * 1024 * 1024;
+const MAX_EDGE = 1600;
+const MAX_UPLOAD_CHARS = 4_000_000;
+
+const readAsDataUrl = (file: File): Promise<string> =>
+  new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error('read failed'));
+    reader.readAsDataURL(file);
+  });
+
+/** Read a photo and, when it's large, re-encode it as a ≤1600px JPEG. */
+async function toUploadDataUrl(file: File): Promise<string> {
+  const raw = await readAsDataUrl(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('decode failed'));
+      el.src = raw;
+    });
+    const scale = Math.min(1, MAX_EDGE / Math.max(img.naturalWidth, img.naturalHeight));
+    if (scale === 1 && file.size <= 1.5 * 1024 * 1024) return raw;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return raw;
+    ctx.fillStyle = '#fff'; // JPEG has no alpha — flatten transparent PNGs onto white
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.86);
+  } catch {
+    return raw; // let the server judge the original
+  }
+}
 
 /**
  * Drag-and-drop / click image upload — replaces the prototype's image-slot.js.
@@ -35,17 +73,16 @@ export function ImageUpload({ target, shape = 'rect', height = 260, currentUrl, 
         return;
       }
       if (file.size > MAX) {
-        setError('Image must be under 6 MB.');
+        setError('Image must be under 15 MB.');
         return;
       }
       setBusy(true);
       try {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as string);
-          reader.onerror = () => reject(new Error('read failed'));
-          reader.readAsDataURL(file);
-        });
+        const dataUrl = await toUploadDataUrl(file);
+        if (dataUrl.length > MAX_UPLOAD_CHARS) {
+          setError('That image is too large to upload — try a smaller one.');
+          return;
+        }
         const { url } = await photoApi.upload(dataUrl, target);
         onUploaded(url);
       } catch {

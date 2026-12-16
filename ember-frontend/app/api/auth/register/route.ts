@@ -5,6 +5,8 @@ import { hashPassword, signAccessToken, issueRefreshToken } from '@/lib/server/s
 import { provisionUser } from '@/lib/server/services/users';
 import { assertRateLimit } from '@/lib/server/services/rateLimit';
 import { setRefreshCookie } from '@/lib/server/authCookies';
+import { sendVerificationEmail } from '@/lib/server/services/emailVerification';
+import { logger } from '@/lib/server/logger';
 import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
@@ -25,6 +27,8 @@ export const POST = route(async (req: NextRequest) => {
 
   const passwordHash = await hashPassword(password);
   const userId = await tx((client) => provisionUser(client, { email, passwordHash, name: name ?? '' }));
+  // Best effort — a mail hiccup must not fail the sign-up (they can resend from the profile page).
+  await sendVerificationEmail(userId).catch((err) => logger.warn({ err: String(err) }, 'Verification email failed'));
 
   const res = json({ accessToken: signAccessToken({ sub: userId, role: 'user' }), user: { id: userId, email, role: 'user' } }, 201);
   setRefreshCookie(res, await issueRefreshToken(userId, req.headers.get('user-agent') ?? undefined));

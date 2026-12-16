@@ -3,7 +3,7 @@ import { config } from '@/lib/server/config';
 import { query, queryOne, tx } from '@/lib/server/db';
 import { exchangeCodeForToken, fetchGoogleProfile } from '@/lib/server/services/google';
 import { provisionUser } from '@/lib/server/services/users';
-import { issueRefreshToken } from '@/lib/server/services/auth';
+import { issueRefreshToken, revokeAllRefreshTokens } from '@/lib/server/services/auth';
 import { setRefreshCookie } from '@/lib/server/authCookies';
 import { logger } from '@/lib/server/logger';
 
@@ -45,9 +45,21 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     let user = await queryOne<UserRow>(`SELECT id, role, status FROM users WHERE google_id = $1`, [profile.sub]);
     let isNew = false;
     if (!user) {
-      const byEmail = await queryOne<UserRow>(`SELECT id, role, status FROM users WHERE email = $1`, [profile.email]);
+      const byEmail = await queryOne<UserRow & { email_verified: boolean }>(
+        `SELECT id, role, status, email_verified FROM users WHERE email = $1`,
+        [profile.email],
+      );
       if (byEmail) {
-        await query(`UPDATE users SET google_id = $1, email_verified = TRUE WHERE id = $2`, [profile.sub, byEmail.id]);
+        if (byEmail.email_verified) {
+          await query(`UPDATE users SET google_id = $1 WHERE id = $2`, [profile.sub, byEmail.id]);
+        } else {
+          // Nobody ever proved they own this address, so whoever registered it
+          // may not be the person Google just vouched for. Drop the existing
+          // password and sessions — the real owner can set a new password from
+          // their profile.
+          await query(`UPDATE users SET google_id = $1, email_verified = TRUE, password_hash = NULL WHERE id = $2`, [profile.sub, byEmail.id]);
+          await revokeAllRefreshTokens(byEmail.id);
+        }
         user = byEmail;
       } else {
         const id = await tx((client) =>

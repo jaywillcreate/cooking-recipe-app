@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_refresh_user ON refresh_tokens(user_id);
+-- Every session refresh looks a token up by its hash.
+CREATE INDEX IF NOT EXISTS idx_refresh_token_hash ON refresh_tokens(token_hash);
 
 CREATE TABLE IF NOT EXISTS profiles (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -364,3 +366,12 @@ CREATE TABLE IF NOT EXISTS recipe_nutrition (
   algo_version  INTEGER NOT NULL DEFAULT 1
 );
 ALTER TABLE recipe_nutrition ADD COLUMN IF NOT EXISTS algo_version INTEGER NOT NULL DEFAULT 1;
+
+-- Email-confirmation links (single use, 48h). Mirrored at runtime by
+-- ensureTable() in lib/server/services/emailVerification.ts.
+CREATE TABLE IF NOT EXISTS email_verifications (
+  token_hash TEXT PRIMARY KEY,
+  user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

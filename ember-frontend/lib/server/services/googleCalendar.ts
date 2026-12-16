@@ -18,18 +18,28 @@ export function calendarRedirectUri(): string {
   return `${config.appOrigin}/api/integrations/google-calendar/callback`;
 }
 
+export const CALENDAR_STATE_COOKIE = 'ember_gcal_state';
+
+// A key of its own, derived from the access secret, so a state token can never
+// double as an API bearer token (and vice versa).
+const stateSecret = (): string => `${config.jwtAccessSecret}:gcal-state`;
+
 /**
  * The OAuth `state` is a short-lived JWT naming the user, so the browser
  * redirect back from Google (which carries no Authorization header) can be
- * tied to the signed-in account without a session lookup.
+ * tied to the signed-in account. It also carries a random nonce that must
+ * match a cookie set on the browser that started the flow — without that, a
+ * consent link could be handed to someone else and attach *their* Google
+ * calendar to the sender's account.
  */
-export function signCalendarState(userId: string): string {
-  return jwt.sign({ sub: userId, purpose: 'gcal' }, config.jwtAccessSecret, { expiresIn: '10m' });
+export function signCalendarState(userId: string, nonce: string): string {
+  return jwt.sign({ sub: userId, purpose: 'gcal', nonce }, stateSecret(), { algorithm: 'HS256', expiresIn: '10m' });
 }
 
-export function verifyCalendarState(state: string): string {
-  const claims = jwt.verify(state, config.jwtAccessSecret) as { sub: string; purpose?: string };
+export function verifyCalendarState(state: string, cookieNonce: string | undefined): string {
+  const claims = jwt.verify(state, stateSecret(), { algorithms: ['HS256'] }) as { sub: string; purpose?: string; nonce?: string };
   if (claims.purpose !== 'gcal') throw new Error('Wrong state purpose');
+  if (!cookieNonce || !claims.nonce || claims.nonce !== cookieNonce) throw new Error('State not bound to this browser');
   return claims.sub;
 }
 

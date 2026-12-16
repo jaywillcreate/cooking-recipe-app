@@ -24,16 +24,36 @@ export class ApiError extends Error {
   }
 }
 
-async function refreshAccessToken(): Promise<boolean> {
-  try {
-    const res = await fetch(`${BASE}/api/auth/refresh`, { method: 'POST', credentials: 'include' });
-    if (!res.ok) return false;
-    const data = (await res.json()) as { accessToken: string };
-    accessToken = data.accessToken;
-    return true;
-  } catch {
-    return false;
+// One refresh at a time: the refresh token rotates on every use, so parallel
+// 401s must share a single call instead of racing each other for it.
+let refreshInFlight: Promise<boolean> | null = null;
+function refreshAccessToken(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = doRefresh().finally(() => {
+      refreshInFlight = null;
+    });
   }
+  return refreshInFlight;
+}
+
+async function doRefresh(): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${BASE}/api/auth/refresh`, { method: 'POST', credentials: 'include' });
+      if (res.ok) {
+        const data = (await res.json()) as { accessToken: string };
+        accessToken = data.accessToken;
+        return true;
+      }
+      // 409 = another tab rotated the token a moment ago and the browser now
+      // holds its replacement cookie — one retry picks that up.
+      if (res.status !== 409) return false;
+    } catch {
+      return false;
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return false;
 }
 
 interface ApiOpts {
@@ -77,6 +97,8 @@ export const authApi = {
   refresh: refreshAccessToken,
   logout: () => api('/api/auth/logout', { method: 'POST' }),
   me: () => api<{ user: User }>('/api/auth/me'),
+  sendVerification: () => api<{ result: 'sent' | 'already_verified' }>('/api/auth/verify/send', { method: 'POST' }),
+  verifyEmail: (token: string) => api<{ ok: boolean }>('/api/auth/verify', { body: { token } }),
 };
 
 export const profileApi = {
@@ -85,6 +107,8 @@ export const profileApi = {
   setAvatar: (avatarUrl: string | null) => api('/api/profile/avatar', { method: 'PUT', body: { avatarUrl } }),
   changePassword: (body: { currentPassword?: string; newPassword: string }) =>
     api('/api/profile/password', { body }),
+  /** Permanently delete the account and everything in it. */
+  deleteAccount: (body: { password?: string; confirmEmail?: string }) => api('/api/profile', { method: 'DELETE', body }),
 };
 
 /** External recipe found by the live web search (links out to the source). */
@@ -213,6 +237,8 @@ export const recipeApi = {
     return api<{ recipes: Recipe[] }>(`/api/recipes?${qs.toString()}`);
   },
   get: (id: string) => api<{ recipe: Recipe }>(`/api/recipes/${id}`),
+  /** Delete one of your own recipes (catalogue recipes can't be deleted). */
+  remove: (id: string) => api<{ ok: boolean }>(`/api/recipes/${id}`, { method: 'DELETE' }),
   rate: (id: string, stars: number) =>
     api<{ myStars: number; starsAvg: number | null; starsCount: number }>(`/api/recipes/${id}/rate`, { body: { stars } }),
   email: (id: string, body: { to: string; note?: string }) =>

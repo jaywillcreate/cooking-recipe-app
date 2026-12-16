@@ -44,6 +44,29 @@ export default function RecipeDetailPage() {
   const heroFallback = recipe ? recipeImageUrl({ ...recipe, photo: null }) : '';
   const { url: heroImageUrl, ready: heroReady } = useGeneratedImage(recipe?.id ?? '', heroFallback);
 
+  // Name the tab after the dish (the layout's title is the generic site one).
+  const recipeTitle = recipe?.title;
+  useEffect(() => {
+    if (!recipeTitle) return;
+    const previous = document.title;
+    document.title = `${recipeTitle} · TastyEmber`;
+    return () => {
+      document.title = previous;
+    };
+  }, [recipeTitle]);
+
+  async function deleteRecipe() {
+    if (!recipe) return;
+    if (!window.confirm(`Delete “${recipe.title}”? This removes it from your cookbook, plans and any shared link, and can't be undone.`)) return;
+    try {
+      await recipeApi.remove(recipe.id);
+      void useApp.getState().refreshSavedCount();
+      router.replace('/cookbook');
+    } catch (err) {
+      window.alert(err instanceof ApiError ? err.message : 'Could not delete the recipe — try again.');
+    }
+  }
+
   async function sendRecipeEmail(e: React.FormEvent) {
     e.preventDefault();
     if (!recipe) return;
@@ -170,7 +193,7 @@ export default function RecipeDetailPage() {
                   </span>
                 ))}
               </div>
-              <div style={{ fontSize: 32, fontWeight: 800, letterSpacing: -0.8, lineHeight: 1.08 }}>{recipe.title}</div>
+              <h1 style={{ fontSize: 32, fontWeight: 800, letterSpacing: -0.8, lineHeight: 1.08, margin: 0 }}>{recipe.title}</h1>
               <div style={{ fontSize: 14.5, lineHeight: 1.6, color: C.muted65, marginTop: 10 }}>{recipe.desc}</div>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 9, flex: 'none' }}>
@@ -181,6 +204,11 @@ export default function RecipeDetailPage() {
                 ✉ Email recipe
               </button>
               <ShareRecipe recipeId={recipe.id} title={recipe.title} />
+              {recipe.origin !== 'seed' && (
+                <button onClick={deleteRecipe} style={{ fontFamily: 'inherit', fontSize: 12.5, fontWeight: 700, cursor: 'pointer', padding: '8px 18px', borderRadius: 999, border: 'none', background: 'none', color: '#b3261e' }}>
+                  Delete recipe
+                </button>
+              )}
               <div style={{ fontSize: 12, color: C.muted55, fontWeight: 500, textAlign: 'center' }}>{recipe.meta}</div>
               <div style={{ display: 'flex', justifyContent: 'center', marginTop: 2 }}>
                 <StarRating recipeId={recipe.id} initialMine={recipe.myStars ?? 0} initialAvg={recipe.starsAvg ?? null} initialCount={recipe.starsCount ?? 0} />

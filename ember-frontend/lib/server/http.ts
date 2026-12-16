@@ -1,4 +1,5 @@
 import 'server-only';
+import crypto from 'node:crypto';
 import { NextResponse, type NextRequest } from 'next/server';
 import { ZodError, type ZodTypeAny, type z } from 'zod';
 import { verifyAccessToken, type Role } from './services/auth';
@@ -73,4 +74,12 @@ export function route<T extends unknown[]>(fn: (req: NextRequest, ...rest: T) =>
 /** Best-effort client IP for rate limiting. */
 export function clientIp(req: NextRequest): string {
   return req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+}
+
+/** Constant-time check of a `Authorization: Bearer <secret>` header against a configured secret. */
+export function bearerMatches(req: NextRequest, secret: string | undefined): boolean {
+  if (!secret) return false;
+  const given = crypto.createHash('sha256').update(req.headers.get('authorization') ?? '').digest();
+  const expected = crypto.createHash('sha256').update(`Bearer ${secret}`).digest();
+  return crypto.timingSafeEqual(given, expected);
 }

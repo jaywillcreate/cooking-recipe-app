@@ -11,7 +11,8 @@ import { pollinationsUrl, hashId, STEP_IMAGE_ISSUES } from '@/lib/tokens';
  * Postgres so each image is generated at most once and then served from the CDN.
  *
  * Providers, in order of preference:
- *   1. Gemini 2.5 Flash Image ("Nano Banana") — when GEMINI_API_KEY is set.
+ *   1. Gemini native image generation ("Nano Banana"; model set by
+ *      config.geminiImageModel) — when GEMINI_API_KEY is set.
  *      Step images are generated image-to-image against the recipe's hero photo
  *      so the whole method reads as one consistent kitchen.
  *   2. Pollinations — fetched SERVER-SIDE (never from the visitor's browser,
@@ -89,6 +90,8 @@ function ensureTable(): Promise<void> {
 }
 
 interface GeminiPart {
+  /** Newer models emit interim "thought" images before the final one — never use those. */
+  thought?: boolean;
   inlineData?: { mimeType?: string; data?: string };
   inline_data?: { mime_type?: string; data?: string };
 }
@@ -115,11 +118,16 @@ async function generateWithGemini(prompt: string, reference?: InlineImage): Prom
   if (reference) parts.push({ inlineData: { mimeType: reference.mime, data: reference.data } });
   parts.push({ text: prompt });
 
-  // Attempt 1: richest request (explicit IMAGE modality + a wide 4:3 frame).
-  // Attempt 2: the canonical bare Nano-Banana request, which is proven to return
-  // an image. We fall back if the API version rejects the config OR returns no
-  // image part — so a version quirk can never silently disable Gemini.
-  const first = await callGemini(key, parts, { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '4:3' } });
+  // Attempt 1: richest request (explicit IMAGE modality, a wide 4:3 frame at the
+  // configured resolution, and a low thinking level to keep latency down).
+  // Attempt 2: the bare request, which every image model accepts. We fall back
+  // if the model rejects the config OR returns no image part — so a model or
+  // API-version quirk can never silently disable Gemini.
+  const first = await callGemini(key, parts, {
+    responseModalities: ['IMAGE'],
+    imageConfig: { aspectRatio: '4:3', imageSize: config.geminiImageSize },
+    thinkingConfig: { thinkingLevel: config.geminiThinkingLevel },
+  });
   if (first !== 'retry') return first;
   const second = await callGemini(key, parts, undefined);
   return second === 'retry' ? null : second;
@@ -151,6 +159,7 @@ async function callGemini(key: string, parts: unknown[], generationConfig?: Reco
     }
     const data = (await res.json()) as { candidates?: { content?: { parts?: GeminiPart[] } }[] };
     for (const part of data.candidates?.[0]?.content?.parts ?? []) {
+      if (part.thought) continue;
       const inline = part.inlineData ?? part.inline_data;
       const b64 = inline?.data;
       if (b64) {

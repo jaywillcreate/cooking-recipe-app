@@ -46,6 +46,9 @@ function isPrivateAddress(addr: string): boolean {
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0) return true; // 192.0.0.0/24 protocol assignments
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+    if (a >= 224) return true; // multicast + reserved
     return false;
   }
   const lower = addr.toLowerCase();
@@ -56,34 +59,82 @@ function isPrivateAddress(addr: string): boolean {
   return false;
 }
 
-/** Fetch the latest recipe from a followed site (real RSS, AI fallback). */
+const MAX_FEED_BYTES = 2 * 1024 * 1024;
+const MAX_FEED_REDIRECTS = 3;
+
+/**
+ * Fetch a feed without letting the target steer us somewhere private: https
+ * only, the address check runs on every hop (redirects are followed by hand,
+ * never by fetch), and the body is size-capped. rss-parser's own parseURL does
+ * none of this, so it must not be used for anything user-supplied.
+ */
+async function fetchFeedText(startUrl: string): Promise<string> {
+  let url = new URL(startUrl);
+  for (let hop = 0; hop <= MAX_FEED_REDIRECTS; hop++) {
+    if (url.protocol !== 'https:' || (url.port && url.port !== '443') || url.username || url.password) {
+      throw new Error('feed_url_not_allowed');
+    }
+    await assertPublicDomain(url.hostname);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        redirect: 'manual',
+        signal: ctrl.signal,
+        headers: {
+          'User-Agent': 'TastyEmber/1.0 (+https://tastyember.com)',
+          Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5',
+        },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) throw new Error('feed_redirect_without_location');
+        url = new URL(location, url);
+        continue;
+      }
+      if (!res.ok) throw new Error(`feed_http_${res.status}`);
+      if (Number(res.headers.get('content-length') ?? 0) > MAX_FEED_BYTES) throw new Error('feed_too_large');
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > MAX_FEED_BYTES) throw new Error('feed_too_large');
+      return buf.toString('utf8');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('feed_too_many_redirects');
+}
+
+const parseFeed = async (url: string) => rss.parseString(await fetchFeedText(url));
+
+/**
+ * Fetch the latest recipe from a followed site's real RSS feed. If the site
+ * has no readable feed we say so — we never invent a recipe and attribute it
+ * to someone else's site.
+ */
 export async function fetchLatestFromSite(
   domain: string,
   profile: ProfileForPrompt,
   userId: string,
-): Promise<{ recipe: GeneratedRecipe; via: 'rss' | 'ai' }> {
+): Promise<{ recipe: GeneratedRecipe; via: 'rss' }> {
   await assertPublicDomain(domain);
   const feeds = [`https://${domain}/feed`, `https://${domain}/feed/`, `https://${domain}/rss`, `https://${domain}/index.xml`];
   for (const url of feeds) {
+    let item: { title?: string; contentSnippet?: string; content?: string; link?: string } | undefined;
     try {
-      const feed = await rss.parseURL(url);
-      const item = feed.items?.[0];
-      if (item?.title) {
-        const recipe = await generateRecipe({
-          kind: 'web', userId, profile,
-          params: { purpose: `Structure this real blog post from ${domain} into our recipe schema`, title: item.title, summary: (item.contentSnippet || item.content || '').slice(0, 600), sourceUrl: item.link },
-        });
-        return { recipe, via: 'rss' };
-      }
+      item = (await parseFeed(url)).items?.[0];
     } catch (err) {
       logger.warn({ err: String(err), url }, 'RSS candidate failed');
+      continue;
+    }
+    if (item?.title) {
+      const recipe = await generateRecipe({
+        kind: 'web', userId, profile,
+        params: { purpose: `Structure this real blog post from ${domain} into our recipe schema`, title: item.title, summary: (item.contentSnippet || item.content || '').slice(0, 600), sourceUrl: item.link },
+      });
+      return { recipe, via: 'rss' };
     }
   }
-  const recipe = await generateRecipe({
-    kind: 'web', userId, profile,
-    params: { purpose: `Invent ONE recipe that could plausibly be the latest post on the food blog ${domain}, matching its typical style and voice`, site: domain },
-  });
-  return { recipe, via: 'ai' };
+  throw badRequest(`${domain} was added, but we couldn't find a recipe feed there to pull its latest post from.`);
 }
 
 // ─── Live web recipe search (Discover → "Fresh from the kitchen") ───────────
@@ -155,7 +206,7 @@ export async function searchWebRecipes(cuisines: string[], liked: string[], limi
 
   const results = await Promise.allSettled(
     feeds.map(async (f) => {
-      const feed = await rss.parseURL(f.url);
+      const feed = await parseFeed(f.url);
       return (feed.items ?? [])
         .slice(0, 4)
         .map((item) => ({

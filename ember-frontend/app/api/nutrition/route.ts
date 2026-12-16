@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import { route, requireUser, readBody, json, badRequest } from '@/lib/server/http';
+import { route, requireUser, readBody, json, badRequest, notFound } from '@/lib/server/http';
 import { query, queryOne, ensureDashboardTables } from '@/lib/server/db';
+import { getVisibleRecipe } from '@/lib/server/services/recipes';
 import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
@@ -48,11 +49,10 @@ export const POST = route(async (req: NextRequest) => {
 
   // Logging a recipe without explicit macros: pull them from its nutrition JSON.
   let { cal, protein, carbs, fat } = body;
-  if (body.recipeId && !cal && !protein && !carbs && !fat) {
-    const r = await queryOne<{ nutrition: { cal?: unknown; protein?: unknown; carbs?: unknown; fat?: unknown } | null }>(
-      `SELECT nutrition FROM recipes WHERE id = $1`,
-      [body.recipeId],
-    );
+  const linked = body.recipeId ? await getVisibleRecipe(u.id, body.recipeId) : null;
+  if (body.recipeId && !linked) throw notFound('Recipe not found');
+  if (linked && !cal && !protein && !carbs && !fat) {
+    const r = linked as { nutrition: { cal?: unknown; protein?: unknown; carbs?: unknown; fat?: unknown } | null };
     const num = (v: unknown) => (typeof v === 'number' ? Math.round(v) : parseInt(String(v ?? ''), 10) || 0);
     if (r?.nutrition) {
       cal = num(r.nutrition.cal);

@@ -9,11 +9,13 @@ import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
 
-const MAX_BYTES = 6 * 1024 * 1024;
+// Serverless requests are capped at 4.5 MB and base64 inflates by a third, so
+// ~3 MB of image is the most that can arrive. The client downsizes before upload.
+const MAX_BYTES = 3 * 1024 * 1024;
 const EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 
 const schema = z.object({
-  dataUrl: z.string().max(9_000_000),
+  dataUrl: z.string().max(4_200_000),
   target: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('avatar') }),
     z.object({ kind: z.literal('recipe'), recipeId: z.string().uuid() }),
@@ -34,7 +36,7 @@ export const POST = route(async (req: NextRequest) => {
   if (!ext) throw badRequest('Only JPEG, PNG or WebP images are allowed');
 
   const buf = Buffer.from(m[2]!, 'base64');
-  if (buf.byteLength > MAX_BYTES) throw badRequest('Image exceeds 6 MB');
+  if (buf.byteLength > MAX_BYTES) throw badRequest('Image exceeds 3 MB');
   if (!looksLikeImage(buf, m[1]!)) throw badRequest('File does not look like a valid image');
 
   const { url } = await put(`ember/${crypto.randomBytes(16).toString('hex')}.${ext}`, buf, {

@@ -21,11 +21,26 @@ export function verifyPassword(hash: string, plain: string): Promise<boolean> {
 
 // ─── Access tokens (short-lived JWT) ────────────────────────────────────────
 export function signAccessToken(claims: AccessClaims): string {
-  return jwt.sign(claims, config.jwtAccessSecret, { expiresIn: config.accessTtl as jwt.SignOptions['expiresIn'] });
+  return jwt.sign({ sub: claims.sub, role: claims.role, typ: 'access' }, config.jwtAccessSecret, {
+    algorithm: 'HS256',
+    expiresIn: config.accessTtl as jwt.SignOptions['expiresIn'],
+  });
 }
 export function verifyAccessToken(token: string): AccessClaims {
-  return jwt.verify(token, config.jwtAccessSecret) as AccessClaims;
+  const claims = jwt.verify(token, config.jwtAccessSecret, { algorithms: ['HS256'] }) as AccessClaims & {
+    typ?: string;
+    purpose?: string;
+  };
+  // Only access tokens are bearer credentials — never a JWT minted for another
+  // purpose (e.g. an OAuth state). Tokens issued before `typ` existed carry
+  // neither claim and stay valid until they expire (15 minutes).
+  if (claims.purpose || (claims.typ && claims.typ !== 'access')) throw new Error('wrong_token_type');
+  if (!claims.sub || (claims.role !== 'user' && claims.role !== 'admin')) throw new Error('bad_claims');
+  return { sub: claims.sub, role: claims.role };
 }
+
+/** A valid argon2id hash of nothing useful — verified against when no account exists, to even out timing. */
+export const DUMMY_PASSWORD_HASH = '$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$b2d5bWluZ3RoZWhhc2hoYXNo';
 
 // ─── Refresh tokens (opaque, hashed at rest, rotated on use) ─────────────────
 const hashToken = (raw: string) => crypto.createHash('sha256').update(raw).digest('hex');
@@ -40,22 +55,40 @@ export async function issueRefreshToken(userId: string, userAgent?: string): Pro
   return raw;
 }
 
-export async function rotateRefreshToken(
-  raw: string,
-  userAgent?: string,
-): Promise<{ userId: string; role: Role; newRaw: string } | null> {
-  const row = await queryOne<{ id: string; user_id: string; role: Role }>(
-    `SELECT rt.id, rt.user_id, u.role
-       FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id
-      WHERE rt.token_hash = $1 AND rt.revoked_at IS NULL AND rt.expires_at > now() AND u.status = 'active'`,
-    [hashToken(raw)],
+export type RotateResult =
+  | { ok: true; userId: string; role: Role; newRaw: string }
+  // `raced`: this token was rotated moments ago (another tab/request won) — the
+  // browser already holds the replacement cookie, so the caller should retry.
+  | { ok: false; raced: boolean };
+
+export async function rotateRefreshToken(raw: string, userAgent?: string): Promise<RotateResult> {
+  const hash = hashToken(raw);
+  // Revoke-and-read in one statement so two concurrent requests can't both
+  // rotate the same token.
+  const row = await queryOne<{ user_id: string; role: Role }>(
+    `UPDATE refresh_tokens rt SET revoked_at = now()
+       FROM users u
+      WHERE u.id = rt.user_id AND rt.token_hash = $1 AND rt.revoked_at IS NULL
+        AND rt.expires_at > now() AND u.status = 'active'
+      RETURNING rt.user_id, u.role`,
+    [hash],
   );
-  if (!row) return null;
-  await query(`UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1`, [row.id]);
+  if (!row) {
+    const recent = await queryOne(
+      `SELECT 1 FROM refresh_tokens WHERE token_hash = $1 AND revoked_at > now() - interval '30 seconds'`,
+      [hash],
+    );
+    return { ok: false, raced: !!recent };
+  }
   const newRaw = await issueRefreshToken(row.user_id, userAgent);
-  return { userId: row.user_id, role: row.role, newRaw };
+  return { ok: true, userId: row.user_id, role: row.role, newRaw };
 }
 
 export async function revokeRefreshToken(raw: string): Promise<void> {
   await query(`UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1`, [hashToken(raw)]);
+}
+
+/** Sign the user out everywhere (password change, suspension, account takeover recovery). */
+export async function revokeAllRefreshTokens(userId: string): Promise<void> {
+  await query(`UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [userId]);
 }

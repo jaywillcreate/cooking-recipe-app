@@ -2,7 +2,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useApp } from '@/lib/store';
-import { profileApi, calendarApi, nutritionApi, mealPlanApi, ApiError } from '@/lib/api';
+import { profileApi, calendarApi, nutritionApi, mealPlanApi, authApi, ApiError } from '@/lib/api';
 import type { CalendarStatus, Profile } from '@/lib/types';
 import { C, mono, CUISINES, DIETS, SKILLS, TIMES, GOALS, chipStyle } from '@/lib/tokens';
 import { ImageUpload } from '@/components/ImageUpload';
@@ -185,6 +185,8 @@ function Dashboard() {
           </button>
         </div>
 
+        {p.emailVerificationRequired && <VerifyEmailBanner email={p.email} />}
+
         <div className="macro-grid" style={{ marginTop: 20 }}>
           {heroTiles.map((t) => (
             <div key={t.label} style={{ background: t.tint, borderRadius: 18, padding: '15px 16px 14px' }}>
@@ -277,6 +279,9 @@ function Dashboard() {
                 <PasswordCard />
               </div>
               <div style={card}>
+                <DeleteAccountCard />
+              </div>
+              <div style={card}>
                 <PreferenceSettings bare only={['email']} />
               </div>
             </div>
@@ -314,7 +319,7 @@ function Dashboard() {
                 <div style={{ flex: 1, minWidth: 220 }}>
                   <div style={{ fontSize: 15.5, fontWeight: 800 }}>Google Calendar</div>
                   <div style={{ fontSize: 12.5, color: C.muted65, lineHeight: 1.55, marginTop: 3 }}>
-                    Send planned meals from your meal plan straight onto your Google Calendar — each lands as a 1-hour event at that meal's usual time.
+                    Send planned meals from your meal plan straight onto your Google Calendar — each lands as a 1-hour event at that meal&apos;s usual time.
                   </div>
                   {cal?.connected && (
                     <div style={{ fontFamily: mono, fontSize: 11.5, color: C.green, marginTop: 8 }}>
@@ -350,6 +355,102 @@ function Dashboard() {
 }
 
 // ─── Password (shared by dashboard Account section) ─────────────────────────
+
+/** Shown until a new account confirms its address — mail to and from it is paused until then. */
+function VerifyEmailBanner({ email }: { email: string }) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  async function send() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const { result } = await authApi.sendVerification();
+      if (result === 'already_verified') {
+        setMsg('Your email is already confirmed.');
+        const cur = useApp.getState().profile;
+        if (cur) useApp.setState({ profile: { ...cur, emailVerified: true, emailVerificationRequired: false } });
+      } else {
+        setMsg(`Sent — open the link we emailed to ${email}.`);
+      }
+    } catch (err) {
+      setMsg(err instanceof ApiError ? err.message : 'Could not send the email — try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div role="status" style={{ marginTop: 18, padding: '13px 16px', borderRadius: 14, background: 'rgba(232,161,60,0.16)', border: `1px solid ${C.gold}`, display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+      <div style={{ flex: 1, minWidth: 220, fontSize: 13.5, lineHeight: 1.5 }}>
+        <b>Confirm your email.</b> Daily recipe emails and sharing by email start once you&apos;ve confirmed {email}.
+        {msg && <div style={{ marginTop: 4, color: C.muted75 }}>{msg}</div>}
+      </div>
+      <button onClick={send} disabled={busy} style={{ fontFamily: 'inherit', fontSize: 12.5, fontWeight: 800, cursor: 'pointer', padding: '9px 16px', borderRadius: 999, border: 'none', background: C.ink, color: '#fff', opacity: busy ? 0.6 : 1 }}>
+        {busy ? 'Sending…' : 'Send confirmation email'}
+      </button>
+    </div>
+  );
+}
+
+/** Permanent account deletion, behind the password (or, for Google-only accounts, typing the email). */
+function DeleteAccountCard() {
+  const p = useApp((s) => s.profile)!;
+  const router = useRouter();
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function remove(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    try {
+      await profileApi.deleteAccount(p.hasPassword ? { password: value } : { confirmEmail: value });
+      await useApp.getState().logout();
+      router.replace('/login');
+    } catch (e2) {
+      setErr(e2 instanceof ApiError ? e2.message : 'Could not delete the account — try again.');
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <div style={{ fontSize: 15.5, fontWeight: 800, marginBottom: 4 }}>Delete account</div>
+      <div style={{ fontSize: 13, color: C.muted65, lineHeight: 1.55, marginBottom: 12 }}>
+        Permanently removes your profile, the recipes you created, your cookbook, meal plans and nutrition log. This can&apos;t be undone.
+      </div>
+      {!open ? (
+        <button onClick={() => setOpen(true)} style={{ fontFamily: 'inherit', fontSize: 13, fontWeight: 700, cursor: 'pointer', padding: '10px 18px', borderRadius: 999, border: '1.5px solid #b3261e', background: 'none', color: '#b3261e' }}>
+          Delete my account…
+        </button>
+      ) : (
+        <form onSubmit={remove} style={{ display: 'flex', flexDirection: 'column', gap: 10, maxWidth: 360 }}>
+          <label style={{ fontSize: 12.5, fontWeight: 700 }}>
+            {p.hasPassword ? 'Enter your password to confirm' : `Type ${p.email} to confirm`}
+            <input
+              type={p.hasPassword ? 'password' : 'email'}
+              autoComplete={p.hasPassword ? 'current-password' : 'off'}
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              required
+              style={{ display: 'block', width: '100%', marginTop: 6, fontFamily: 'inherit', fontSize: 14, padding: '10px 12px', borderRadius: 10, border: `1.5px solid ${C.line}`, background: C.bg }}
+            />
+          </label>
+          {err && <div role="alert" style={{ fontSize: 12.5, color: '#b3261e' }}>{err}</div>}
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button type="submit" disabled={busy || !value} style={{ fontFamily: 'inherit', fontSize: 13, fontWeight: 800, cursor: 'pointer', padding: '10px 18px', borderRadius: 999, border: 'none', background: '#b3261e', color: '#fff', opacity: busy || !value ? 0.6 : 1 }}>
+              {busy ? 'Deleting…' : 'Permanently delete'}
+            </button>
+            <button type="button" onClick={() => { setOpen(false); setValue(''); setErr(null); }} style={{ fontFamily: 'inherit', fontSize: 13, fontWeight: 700, cursor: 'pointer', padding: '10px 18px', borderRadius: 999, border: `1.5px solid ${C.line}`, background: 'none', color: C.ink }}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
 
 function PasswordCard() {
   const { profile } = useApp();

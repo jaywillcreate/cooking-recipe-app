@@ -167,3 +167,17 @@ export function renderShoppingListEmail(title: string, items: string[]): { subje
   const text = `Shopping list — ${title}\n\n${items.map((i) => `☐ ${i}`).join('\n')}\n\n— via TastyEmber`;
   return { subject: `🛒 Shopping list: ${title}`, html, text };
 }
+
+/** "Confirm this is your address" — sent on sign-up and on request. */
+export function renderVerificationEmail(confirmUrl: string): { subject: string; html: string; text: string } {
+  const html = `<!doctype html><html><body style="margin:0;background:#faf5ec;font-family:Archivo,Helvetica,Arial,sans-serif;color:#241a12">
+  <div style="max-width:560px;margin:0 auto;padding:28px">
+    <div style="font-size:20px"><span style="font-family:'Brush Script MT',cursive;color:#c4552d;font-size:21px">Tasty</span><span style="font-weight:900;letter-spacing:-.5px">Ember<span style="color:#c4552d">.</span></span></div>
+    <h1 style="font-size:24px;margin:22px 0 8px;font-weight:800">Confirm your email</h1>
+    <p style="color:rgba(36,26,18,.7);font-size:14px;line-height:1.6;margin:0 0 18px">Someone created a TastyEmber account with this address. If that was you, confirm it so we can send you your daily recipe and let you email recipes and shopping lists.</p>
+    <a href="${esc(confirmUrl)}" style="display:inline-block;background:#c4552d;color:#fff;text-decoration:none;padding:12px 22px;border-radius:999px;font-weight:700;font-size:14px">Confirm my email →</a>
+    <p style="color:rgba(36,26,18,.5);font-size:12px;line-height:1.6;margin-top:26px">The link works for 48 hours. If you didn't create an account, ignore this email — nothing will be sent to you again.</p>
+  </div></body></html>`;
+  const text = `Confirm your TastyEmber email\n\nSomeone created a TastyEmber account with this address. If that was you, open this link to confirm it (valid for 48 hours):\n${confirmUrl}\n\nIf you didn't create an account, ignore this email.`;
+  return { subject: 'Confirm your TastyEmber email', html, text };
+}

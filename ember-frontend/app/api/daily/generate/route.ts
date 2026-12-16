@@ -1,6 +1,5 @@
 import { route, requireUser, json, HttpError } from '@/lib/server/http';
-import { assertUnderDailyLimit } from '@/lib/server/services/usage';
-import { assertRateLimit } from '@/lib/server/services/rateLimit';
+import { assertGenerationAllowed } from '@/lib/server/services/usage';
 import { generateDailyFor } from '@/lib/server/services/daily';
 import { serializeRecipeForUser } from '@/lib/server/services/recipes';
 import type { NextRequest } from 'next/server';
@@ -10,8 +9,7 @@ export const maxDuration = 60;
 
 export const POST = route(async (req: NextRequest) => {
   const u = requireUser(req);
-  await assertRateLimit('gen:global', 60, 60, 'The kitchen is busy — try again shortly.');
-  await assertUnderDailyLimit(u.id);
+  await assertGenerationAllowed(u.id);
   const force = req.nextUrl.searchParams.get('force') === '1' || req.nextUrl.searchParams.get('force') === 'true';
   try {
     const { recipe, alreadyExisted } = await generateDailyFor(u.id, { force, sendMail: false });

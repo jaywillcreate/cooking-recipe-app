@@ -34,7 +34,7 @@ export const GET = route(async (req: NextRequest) => {
     `SELECT to_char(m.plan_date, 'YYYY-MM-DD') AS "date", m.slot,
             COALESCE(NULLIF(m.title, ''), r.title, '') AS title,
             r.ingredients AS ingredients, m.recipe_id AS "recipeId"
-       FROM meal_plans m LEFT JOIN recipes r ON r.id = m.recipe_id
+       FROM meal_plans m LEFT JOIN recipes r ON r.id = m.recipe_id AND (r.owner_id IS NULL OR r.owner_id = m.user_id)
       WHERE m.user_id = $1 AND m.plan_date BETWEEN $2 AND $3
       ORDER BY m.plan_date,
         CASE m.slot WHEN 'breakfast' THEN 0 WHEN 'lunch' THEN 1 WHEN 'snack' THEN 2 ELSE 3 END`,
