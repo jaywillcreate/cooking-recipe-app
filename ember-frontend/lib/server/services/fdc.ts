@@ -26,6 +26,26 @@ const BASE = 'https://api.nal.usda.gov/fdc/v1';
 
 /** USDA nutrient ids for the four macros the app shows. */
 const NUTRIENT = { energy: 1008, protein: 1003, fat: 1004, carbs: 1005 } as const;
+// Foundation records often report energy only under the Atwater ids (specific,
+// then general factors) and leave 1008 out entirely.
+const ENERGY_ATWATER = [2048, 2047] as const;
+
+/**
+ * Matches cached before this instant were made under older ranking rules and
+ * are resolved again on next use. Bump it whenever lib/fdcRank.ts changes in a
+ * way that should overturn earlier matches.
+ */
+const MATCH_RULES_SINCE = '2026-12-17T00:00:00Z';
+
+/**
+ * A record with protein/carbs/fat but no energy figure isn't a zero-calorie
+ * food — it's a food whose energy USDA filed elsewhere. Derive it from the
+ * macros (4/4/9) rather than silently counting the ingredient as 0 kcal.
+ */
+function withEnergy(m: FdcFood['per100g']): FdcFood['per100g'] {
+  if (m.cal > 0 || m.protein + m.carbs + m.fat <= 0) return m;
+  return { ...m, cal: Math.round(4 * m.protein + 4 * m.carbs + 9 * m.fat) };
+}
 
 export interface FdcFood {
   fdcId: number;
@@ -125,7 +145,7 @@ async function fetchFood(fdcId: number): Promise<FetchOutcome> {
     [fdcId],
   );
   if (cached) {
-    return { food: { fdcId: cached.fdc_id, description: cached.description, dataType: cached.data_type, per100g: cached.per_100g, portions: cached.portions } };
+    return { food: { fdcId: cached.fdc_id, description: cached.description, dataType: cached.data_type, per100g: withEnergy(cached.per_100g), portions: cached.portions } };
   }
 
   const detail = await fdcGet<FoodDetailResponse>(`/food/${fdcId}`, { format: 'full' });
@@ -135,12 +155,12 @@ async function fetchFood(fdcId: number): Promise<FetchOutcome> {
     const row = (detail.foodNutrients ?? []).find((n) => n.nutrient?.id === id);
     return typeof row?.amount === 'number' ? row.amount : 0;
   };
-  const per100g = {
-    cal: amountOf(NUTRIENT.energy),
+  const per100g = withEnergy({
+    cal: amountOf(NUTRIENT.energy) || amountOf(ENERGY_ATWATER[0]) || amountOf(ENERGY_ATWATER[1]),
     protein: amountOf(NUTRIENT.protein),
     carbs: amountOf(NUTRIENT.carbs),
     fat: amountOf(NUTRIENT.fat),
-  };
+  });
   // Foundation records often carry only analytical detail (fatty acid
   // profiles, no Energy) — "Oil, olive, extra virgin" is one. Useless to us,
   // but the record is real, so this is a miss to move past, not an outage.
@@ -187,7 +207,10 @@ export async function lookupIngredient(name: string): Promise<LookupResult> {
   if (term.length < 2) return { food: null, apiFailed: false };
   await ensureFdcTables();
 
-  const known = await queryOne<{ fdc_id: number | null }>(`SELECT fdc_id FROM fdc_matches WHERE term = $1`, [term]);
+  const known = await queryOne<{ fdc_id: number | null }>(
+    `SELECT fdc_id FROM fdc_matches WHERE term = $1 AND matched_at >= $2::timestamptz`,
+    [term, MATCH_RULES_SINCE],
+  );
   if (known) {
     if (!known.fdc_id) return { food: null, apiFailed: false };
     const cached = await fetchFood(known.fdc_id);

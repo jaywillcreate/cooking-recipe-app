@@ -1,6 +1,7 @@
-import { route, json, unauthorized } from '@/lib/server/http';
+import { route, json, unauthorized, bearerMatches } from '@/lib/server/http';
 import { config } from '@/lib/server/config';
 import { backfillPublicNutrition } from '@/lib/server/services/nutritionCalc';
+import { runMaintenance } from '@/lib/server/services/maintenance';
 import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
@@ -15,9 +16,9 @@ export const maxDuration = 60;
  * than in one run against the USDA rate limit.
  */
 async function handler(req: NextRequest) {
-  const auth = req.headers.get('authorization');
-  if (!config.cronSecret || auth !== `Bearer ${config.cronSecret}`) throw unauthorized('Invalid cron secret');
-  return json({ ok: true, ...(await backfillPublicNutrition()) });
+  if (!bearerMatches(req, config.cronSecret)) throw unauthorized('Invalid cron secret');
+  const maintenance = await runMaintenance();
+  return json({ ok: true, ...(await backfillPublicNutrition()), maintenance });
 }
 
 export const GET = route(handler);

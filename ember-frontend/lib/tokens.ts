@@ -199,7 +199,7 @@ export function pollinationsUrl(prompt: string, width: number, height: number, s
  * raw/cooked textures, floating objects).
  */
 const REALISM =
-  'photorealistic; natural human hands with the correct number of hands and fingers and a natural grip on any tool; cooked and raw textures accurate and consistent for this exact stage of cooking (never mix raw and finished looks); no floating, duplicated, distorted or invented objects; no text, labels or watermarks';
+  'photorealistic, one continuous photograph (a single frame, never a collage or split panel); if the cook appears at all it is only as hands and forearms entering from the edge of the frame, with a natural grip and five fingers per hand — the rest of the cook stays out of view; cooked and raw textures accurate and consistent for this exact stage of cooking (never mix raw and finished looks); portions at true-to-life size; every object resting on a surface or held in a hand; free of any lettering, labels or watermarks';
 
 const PLATED_STYLE =
   'editorial food photography: soft, diffused natural side-lighting from a large window with gentle shadows and subtle negative fill for a three-dimensional look; a non-reflective matte ceramic plate on a neutral matte surface (dark slate, weathered wood or concrete); minimal rustic props; one authentic finishing detail (an intentional garnish, a light sauce drip or a few crumbs); clean, slightly out-of-focus background; the food plated to culinary-industry standards';
@@ -207,9 +207,21 @@ const PLATED_STYLE =
 const PREP_STYLE =
   "instructional cookbook photography: bright, soft, diffused natural side-lighting with high clarity and crisp detail and no harsh glare on tools or wet ingredients; a neutral, clean, non-reflective matte surface (marble, light wood or concrete); the recipe's raw, whole ingredients arranged tidily in the background to show the components; an uncluttered, instructional frame focused on the hands executing the technique";
 
+// Bump a version to invalidate cached images after a prompt change. Steps are
+// versioned separately so improving them doesn't force every hero to be remade.
+export const HERO_CACHE_VERSION = 'v3';
+export const STEP_CACHE_VERSION = 'v5';
+
 /** Build the image-generation prompt for a specific recipe's finished dish. */
-export function recipeImagePrompt(title: string, cuisine: string): string {
-  return `Appetizing 45-degree hero photo of the finished dish "${title}" (${cuisine} cuisine), beautifully plated and garnished. ${PLATED_STYLE}. ${REALISM}.`;
+export function recipeImagePrompt(title: string, cuisine: string, description?: string | null): string {
+  // The name alone leaves the model guessing what is on the plate; the
+  // recipe's own one-line description says which components to show.
+  const desc = (description ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  return (
+    `Appetizing hero photo, from a 45-degree diner's perspective, of the finished dish "${title}" (${cuisine} cuisine), plated for one and garnished.` +
+    (desc ? ` What is on the plate: ${desc} Every component named there is clearly visible and identifiable.` : '') +
+    ` The plate is the entire subject — the table is set and the diner has not yet sat down. ${PLATED_STYLE}. ${REALISM}.`
+  );
 }
 
 /**
@@ -218,9 +230,21 @@ export function recipeImagePrompt(title: string, cuisine: string): string {
  * involved. This grounds the generated image in real cooking so pans are on the
  * heat, ingredients land in the right container, and utensils match the task.
  */
-function analyzeStep(text: string): { scene: string; angle: string; motion: string; plated: boolean } {
-  const s = ` ${text.toLowerCase()} `;
+export function analyzeStep(text: string): { scene: string; angle: string; motion: string; plated: boolean } {
+  // Asides explain why, they don't describe the action: "patting dry ensures a
+  // crisp, not steamed, crust" is not a step on the stove, and "mash off-heat
+  // … residual heat keeps it loose" is the opposite of one. Drop them, and the
+  // negated-heat phrases, before reading the step for its technique.
+  const action = text
+    .toLowerCase()
+    .replace(/\s[—–-]\s.*$/, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\b(off[- ]heat|off the heat|remove(d)? from (the )?heat|residual heat|carryover( cooking)?|keep(s|ing)? warm|until (just )?warm|room temperature|not steamed|preheat(ed)?)\b/g, ' ');
+  // A leading label ("Season fish:", "Mise en place:", "Plate:") names the step.
+  const lead = /^\s*([a-z][a-z' -]{2,28}):/.exec(action)?.[1] ?? '';
+  const s = ` ${action} `;
   const has = (...ws: string[]) => ws.some((w) => s.includes(w));
+  const leads = (...ws: string[]) => ws.some((w) => lead.includes(w));
 
   // Explicit vessel wins; otherwise infer from the action below.
   let vessel =
@@ -236,13 +260,20 @@ function analyzeStep(text: string): { scene: string; angle: string; motion: stri
     has(' bowl') ? 'a mixing bowl' :
     '';
 
-  const onHeat = has('sear', 'saut', 'fry', 'brown', 'boil', 'simmer', 'sizzl', 'melt', 'reduce', 'deglaze', 'poach', 'steam', 'caramel', 'scramble', 'stir-fry', 'stir fry', 'blanch', 'render', 'heat ', 'cook', 'toast', 'sweat', 'crisp');
-  const oven = has('bake', 'roast', 'broil');
-  const grill = has('grill', 'barbecue', 'char');
-  const cut = has('chop', 'dice', 'slice', 'mince', 'julienne', 'peel', 'grate', 'shred', 'cut ', 'trim');
-  const mix = has('whisk', 'mix', 'combine', 'beat', 'fold', 'stir together', 'toss', 'marinat', 'coat', 'season', 'mash', 'knead', 'dress', 'whip', 'blend', 'batter');
+  // Steps whose label says they happen away from the heat stay there, whatever
+  // cooking words appear later in the sentence.
+  const prepLabel = leads('mise en place', 'prep', 'season', 'marinat', 'rest', 'plate', 'serve', 'garnish', 'assemble', 'pickle', 'dress', 'build', 'make the');
+  const resting = leads('rest') || /^\s*(rest|let (it|them|the [a-z]+) (rest|sit|stand)|set (it |them )?aside)\b/.test(action);
+  const away = prepLabel || resting;
+  const inPan = has('skillet', 'frying pan', 'fry pan', ' pan');
+  const onHeat = !away && has('sear', 'saut', 'fry', 'brown', 'boil', 'simmer', 'sizzl', 'melt', 'reduce', 'deglaze', 'poach', 'steam', 'caramel', 'scramble', 'stir-fry', 'stir fry', 'blanch', 'blister', 'render', 'heat ', 'cook', 'toast', 'sweat', 'crisp', 'char');
+  const oven = !away && has('bake', 'roast', 'broil');
+  // "Char in a dry skillet" is stovetop work; only a real grill gets grill marks.
+  const grill = !away && (has('grill pan') ? false : has('barbecue') || (has('grill', 'char') && !inPan));
+  const cut = leads('mise en place', 'prep') || has('chop', 'dice', 'slice', 'mince', 'julienne', 'peel', 'grate', 'shred', 'cut ', 'trim', 'cube');
+  const mix = has('whisk', 'mix', 'combine', 'beat', 'fold', 'stir together', 'toss', 'marinat', 'coat', 'season', 'rub', 'mash', 'knead', 'dress', 'whip', 'blend', 'batter');
   const add = has('add', 'pour', 'drop', 'sprinkle', 'stir in', 'incorporat', 'transfer', 'fold in', 'arrange', 'layer', 'top with', 'spoon');
-  const plate = has('serve', 'plated', 'garnish', 'drizzle', 'top with', 'among bowls', 'among plates', 'between bowls', 'between plates', 'onto plates', 'onto a plate', 'to plates', 'to bowls', 'serving');
+  const plate = !resting && (leads('plate', 'serve', 'garnish', 'assemble') || has('serve', 'plated', 'garnish', 'drizzle', 'top with', 'among bowls', 'among plates', 'between bowls', 'between plates', 'onto plates', 'onto a plate', 'onto each plate', 'to plates', 'to bowls'));
 
   if (!vessel) {
     if (oven) vessel = 'a baking dish';
@@ -263,7 +294,16 @@ function analyzeStep(text: string): { scene: string; angle: string; motion: stri
   let motion = '';
   let plated = false;
 
-  if (oven) {
+  if (resting) {
+    scene = 'the cooked food resting undisturbed on a plate or board on the counter, away from the heat';
+    angle = '45-degree';
+    motion = '';
+  } else if (leads('plate', 'serve', 'garnish', 'assemble') || /^\s*(garnish|serve|plate|divide)\b/.test(action)) {
+    scene = 'the finished dish being portioned and garnished on serving plates or bowls';
+    angle = '45-degree diner\'s';
+    motion = 'a final garnish being placed by hand';
+    plated = true;
+  } else if (oven) {
     scene = `${vessel} of food going into or resting inside a home oven`;
     angle = '45-degree';
     motion = 'golden colour just beginning to develop';
@@ -278,8 +318,9 @@ function analyzeStep(text: string): { scene: string; angle: string; motion: stri
     angle = 'top-down overhead';
     motion = has('pour') ? 'a smooth stream pouring in' : 'the mixture caught in motion';
   } else if (cut) {
-    const verb = text.match(/\b(chop|dice|slice|mince|peel|grate|shred|trim)\w*/i)?.[0]?.toLowerCase() ?? 'cut';
-    scene = `ingredients being ${verb} on a wooden cutting board — one hand steadying the food, the other holding a sharp chef's knife in a safe grip`;
+    const CUTS: [string, string][] = [['chop', 'chopped'], ['dic', 'diced'], ['slic', 'sliced'], ['minc', 'minced'], ['peel', 'peeled'], ['grat', 'grated'], ['shred', 'shredded'], ['trim', 'trimmed'], ['cub', 'cubed']];
+    const how = CUTS.find(([stem]) => s.includes(` ${stem}`))?.[1] ?? 'cut';
+    scene = `ingredients being ${how} on a wooden cutting board — one hand steadying the food, the other holding a sharp chef's knife in a safe grip`;
     angle = 'macro close-up';
     motion = 'clean, even knife cuts';
   } else if (plate) {
@@ -291,7 +332,7 @@ function analyzeStep(text: string): { scene: string; angle: string; motion: stri
     scene = `the ingredients resting in ${vessel}`;
   }
 
-  if (add && !cut && !plate && !oven) {
+  if (add && !cut && !plate && !oven && !resting) {
     scene += `; the ingredient this step names shown mid-motion clearly being added INTO ${vessel}`;
     motion = motion || 'the ingredient caught mid-pour or mid-drop as it enters the vessel';
   }
@@ -313,15 +354,18 @@ export const STEP_IMAGE_ISSUES: { key: string; label: string; fix: string }[] = 
 ];
 
 /** Build the image-generation prompt illustrating a single method step. */
-export function stepImagePrompt(cuisine: string, stepText: string, title?: string): string {
-  const clean = stepText.replace(/\s+/g, ' ').slice(0, 260);
-  const dish = title ? ` while making "${title}" (${cuisine} cuisine)` : ` (${cuisine} cuisine)`;
+export function stepImagePrompt(cuisine: string, stepText: string, _title?: string): string {
+  const clean = stepText.replace(/\s+/g, ' ').slice(0, 420);
+  // Deliberately NOT naming the dish: the title drags the finished plate (its
+  // sauce, its garnish) into every step, including the ones where the fish is
+  // still raw. The step text says what is in play.
+  const dish = ` from a ${cuisine} recipe`;
   const a = analyzeStep(clean);
   return [
-    `Photorealistic ${a.angle} instructional cooking photo showing exactly this recipe step${dish}: "${clean}".`,
+    `Photorealistic ${a.angle} instructional cooking photo showing exactly this one step${dish}: "${clean}". Show only the foods this step itself mentions, in the state they would be in at this point.`,
     `Show: ${a.scene}.`,
     a.motion ? `Capture an authentic mid-action moment: ${a.motion}.` : '',
-    `Cooking realism (must obey): any pan or pot used to cook sits directly on a lit stovetop burner over visible heat — never floating or on a bare counter; ingredients being added are clearly going INTO the correct pan, pot or bowl (not beside it); the cooking technique shown must be culinarily correct for this step; include only the ingredients and utensils this exact step needs; utensils must match the task (knife for cutting, whisk/spoon for mixing, tongs or spatula at the pan).`,
+    `Cooking realism (must obey): a pan or pot that is actively cooking sits directly on a lit stovetop burner; food that is being prepped, seasoned, rested or plated is on the counter, away from the heat; ingredients being added are clearly going INTO the correct pan, pot or bowl (not beside it); the cooking technique shown must be culinarily correct for this step; include only the ingredients and utensils this exact step needs; utensils must match the task (knife for cutting, whisk/spoon for mixing, tongs or spatula at the pan).`,
     `${a.plated ? PLATED_STYLE : PREP_STYLE}. ${REALISM}.`,
   ].filter(Boolean).join(' ');
 }
@@ -337,6 +381,12 @@ export function stepImagePrompt(cuisine: string, stepText: string, title?: strin
 export function recipeImageUrl(r: ImageableRecipe): string {
   if (r.photo) return r.photo;
   return `/api/img/recipe/${r.id}`;
+}
+
+/** Card-sized version of a recipe's image (≈512px wide) for grids and lists. */
+export function recipeThumbUrl(r: ImageableRecipe): string {
+  if (r.photo) return r.photo;
+  return `/api/img/recipe/${r.id}?s=thumb`;
 }
 
 /** Keyless Pollinations instructional image for one method step. */

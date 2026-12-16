@@ -1,17 +1,20 @@
 import 'server-only';
 import crypto from 'node:crypto';
-import { put } from '@vercel/blob';
+import { put, del } from '@vercel/blob';
 import { query, queryOne } from '../db';
 import { config } from '../config';
 import { logger } from '../logger';
+import { hitRateLimit } from './rateLimit';
 import { pollinationsUrl, hashId, STEP_IMAGE_ISSUES } from '@/lib/tokens';
+import { KITCHEN_SET_PROMPT, referenceLegend } from '@/lib/stepShots';
 
 /**
  * Recipe & step imagery, resolved to a durable Vercel Blob URL and cached in
  * Postgres so each image is generated at most once and then served from the CDN.
  *
  * Providers, in order of preference:
- *   1. Gemini 2.5 Flash Image ("Nano Banana") — when GEMINI_API_KEY is set.
+ *   1. Gemini native image generation ("Nano Banana"; model set by
+ *      config.geminiImageModel) — when GEMINI_API_KEY is set.
  *      Step images are generated image-to-image against the recipe's hero photo
  *      so the whole method reads as one consistent kitchen.
  *   2. Pollinations — fetched SERVER-SIDE (never from the visitor's browser,
@@ -89,6 +92,8 @@ function ensureTable(): Promise<void> {
 }
 
 interface GeminiPart {
+  /** Newer models emit interim "thought" images before the final one — never use those. */
+  thought?: boolean;
   inlineData?: { mimeType?: string; data?: string };
   inline_data?: { mime_type?: string; data?: string };
 }
@@ -107,34 +112,49 @@ interface Size {
 
 // ─── Gemini (Nano Banana) ────────────────────────────────────────────────────
 
-async function generateWithGemini(prompt: string, reference?: InlineImage): Promise<Generated | null> {
+interface GeminiOpts {
+  /** Model to use — defaults to the hero model. */
+  model?: string;
+  /** Images the prompt refers to, in the order it names them ("the first reference image…"). */
+  references?: InlineImage[];
+  /** Output frame. Always set — with a reference attached the model otherwise copies the reference's shape. */
+  aspectRatio?: string;
+}
+
+async function generateWithGemini(prompt: string, opts: GeminiOpts = {}): Promise<Generated | null> {
   const key = config.geminiApiKey;
   if (!key) return null;
 
   const parts: unknown[] = [];
-  if (reference) parts.push({ inlineData: { mimeType: reference.mime, data: reference.data } });
+  for (const ref of opts.references ?? []) parts.push({ inlineData: { mimeType: ref.mime, data: ref.data } });
   parts.push({ text: prompt });
 
-  // Attempt 1: richest request (explicit IMAGE modality + a wide 4:3 frame).
-  // Attempt 2: the canonical bare Nano-Banana request, which is proven to return
-  // an image. We fall back if the API version rejects the config OR returns no
-  // image part — so a version quirk can never silently disable Gemini.
-  const first = await callGemini(key, parts, { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '4:3' } });
+  // Attempt 1: richest request (explicit IMAGE modality, a wide 4:3 frame at the
+  // configured resolution, and a low thinking level to keep latency down).
+  // Attempt 2: the bare request, which every image model accepts. We fall back
+  // if the model rejects the config OR returns no image part — so a model or
+  // API-version quirk can never silently disable Gemini.
+  const model = opts.model ?? config.geminiImageModel;
+  const first = await callGemini(key, model, parts, {
+    responseModalities: ['IMAGE'],
+    imageConfig: { aspectRatio: opts.aspectRatio ?? '4:3', imageSize: config.geminiImageSize },
+    thinkingConfig: { thinkingLevel: config.geminiThinkingLevel },
+  });
   if (first !== 'retry') return first;
-  const second = await callGemini(key, parts, undefined);
+  const second = await callGemini(key, model, parts, undefined);
   return second === 'retry' ? null : second;
 }
 
 type GeminiResult = Generated | null | 'retry';
 
-async function callGemini(key: string, parts: unknown[], generationConfig?: Record<string, unknown>): Promise<GeminiResult> {
+async function callGemini(key: string, model: string, parts: unknown[], generationConfig?: Record<string, unknown>): Promise<GeminiResult> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), GEMINI_TIMEOUT_MS);
   try {
     const body: Record<string, unknown> = { contents: [{ parts }] };
     if (generationConfig) body.generationConfig = generationConfig;
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${config.geminiImageModel}:generateContent`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
@@ -151,6 +171,7 @@ async function callGemini(key: string, parts: unknown[], generationConfig?: Reco
     }
     const data = (await res.json()) as { candidates?: { content?: { parts?: GeminiPart[] } }[] };
     for (const part of data.candidates?.[0]?.content?.parts ?? []) {
+      if (part.thought) continue;
       const inline = part.inlineData ?? part.inline_data;
       const b64 = inline?.data;
       if (b64) {
@@ -226,27 +247,205 @@ async function fetchAsInline(url: string): Promise<InlineImage | null> {
   }
 }
 
-async function uploadAndCache(cacheKey: string, img: Generated, provider: string): Promise<string> {
-  const ext = EXT[img.mime] ?? 'png';
-  const { url } = await put(`ember/gen/${crypto.randomBytes(16).toString('hex')}.${ext}`, img.buffer, {
+export interface ImageEntry {
+  url: string;
+  /** Who actually made the image — 'gemini' or 'pollinations'. */
+  provider: string;
+}
+
+// ─── Delivery encoding ───────────────────────────────────────────────────────
+// The image model hands back ~1.6 MB PNGs. Served as-is, a page of recipe
+// cards is tens of megabytes. Everything is re-encoded once, at write time, to
+// WebP at the largest size it is ever displayed — plus a small thumbnail for
+// cards — so no per-view image optimisation is needed (or billed).
+
+/** Longest display widths (CSS px × 2 for dense screens). */
+const WIDTH = { hero: 1280, step: 960, thumb: 512, reference: 1024 } as const;
+const THUMB = '@thumb';
+
+type Sharp = (typeof import('sharp'))['default'];
+let sharpLoad: Promise<Sharp | null> | null = null;
+function loadSharp(): Promise<Sharp | null> {
+  sharpLoad ??= import('sharp').then(
+    (m) => m.default ?? (m as unknown as Sharp),
+    (err) => {
+      logger.warn({ err: String(err) }, 'sharp unavailable — images will be stored unoptimised');
+      return null;
+    },
+  );
+  return sharpLoad;
+}
+
+/** Re-encode to WebP no wider than `maxWidth`. Returns the input untouched if that isn't possible. */
+async function toWebp(img: Generated, maxWidth: number, quality = 80): Promise<Generated> {
+  try {
+    const sharp = await loadSharp();
+    if (!sharp) return img;
+    const buffer = await sharp(img.buffer).rotate().resize({ width: maxWidth, withoutEnlargement: true }).webp({ quality }).toBuffer();
+    return { buffer, mime: 'image/webp' };
+  } catch (err) {
+    logger.warn({ err: String(err) }, 'WebP encode failed — storing the original');
+    return img;
+  }
+}
+
+const EXT_OUT: Record<string, string> = { ...EXT, 'image/webp': 'webp' };
+
+async function putBlob(img: Generated): Promise<string> {
+  const { url } = await put(`ember/gen/${crypto.randomBytes(16).toString('hex')}.${EXT_OUT[img.mime] ?? 'png'}`, img.buffer, {
     access: 'public',
     contentType: img.mime,
     token: blobToken(),
+    // Content is immutable (a new image gets a new random name) — let browsers and the CDN keep it for a year.
+    cacheControlMaxAge: 31_536_000,
   });
+  return url;
+}
+
+async function writeEntry(cacheKey: string, url: string, provider: string, replace: boolean): Promise<ImageEntry> {
+  if (replace) {
+    await query(
+      `INSERT INTO generated_images (cache_key, url, provider) VALUES ($1, $2, $3)
+       ON CONFLICT (cache_key) DO UPDATE SET url = EXCLUDED.url, provider = EXCLUDED.provider, created_at = now()`,
+      [cacheKey, url, provider],
+    );
+    return { url, provider };
+  }
   // If two requests raced, the first winner's URL stays; ours is a harmless orphan.
   await query(
     `INSERT INTO generated_images (cache_key, url, provider) VALUES ($1, $2, $3)
      ON CONFLICT (cache_key) DO NOTHING`,
     [cacheKey, url, provider],
   );
-  const row = await queryOne<{ url: string }>(`SELECT url FROM generated_images WHERE cache_key = $1`, [cacheKey]);
-  return row?.url ?? url;
+  return (await getCached(cacheKey)) ?? { url, provider };
 }
 
-async function getCached(cacheKey: string): Promise<string | null> {
-  const hit = await queryOne<{ url: string }>(`SELECT url FROM generated_images WHERE cache_key = $1`, [cacheKey]);
-  return hit?.url ?? null;
+/**
+ * Store a freshly made image under `cacheKey`, encoded for delivery. With
+ * `thumb`, a card-sized copy is stored alongside it under `<cacheKey>@thumb`.
+ */
+async function uploadAndCache(
+  cacheKey: string,
+  img: Generated,
+  provider: string,
+  opts: { replace?: boolean; maxWidth: number; thumb?: boolean },
+): Promise<ImageEntry> {
+  const main = await toWebp(img, opts.maxWidth);
+  const entry = await writeEntry(cacheKey, await putBlob(main), provider, !!opts.replace);
+  if (opts.thumb && main.mime === 'image/webp') {
+    try {
+      const small = await toWebp(img, WIDTH.thumb, 74);
+      await writeEntry(cacheKey + THUMB, await putBlob(small), provider, true);
+    } catch (err) {
+      logger.warn({ err: String(err), cacheKey }, 'Thumbnail write failed');
+    }
+  }
+  return entry;
 }
+
+async function getCached(cacheKey: string): Promise<ImageEntry | null> {
+  return queryOne<ImageEntry>(`SELECT url, provider FROM generated_images WHERE cache_key = $1`, [cacheKey]);
+}
+
+async function fetchImage(url: string): Promise<Generated | null> {
+  const inline = await fetchAsInline(url);
+  return inline ? { buffer: Buffer.from(inline.data, 'base64'), mime: inline.mime } : null;
+}
+
+/**
+ * Bring an image stored before delivery encoding existed (a raw PNG from the
+ * model) up to date: re-encode it in place and give it a thumbnail. No image
+ * model is involved — this only shrinks what is already there. Returns the
+ * entry to serve.
+ */
+export async function optimizeStored(cacheKey: string, entry: ImageEntry): Promise<ImageEntry> {
+  if (!/\.png(\?|$)/i.test(entry.url)) return entry;
+  if (!(await acquireLease(`opt:${cacheKey}`, 60))) return entry; // someone else is on it
+  try {
+    const original = await fetchImage(entry.url);
+    if (!original) return entry;
+    const main = await toWebp(original, WIDTH.hero);
+    if (main.mime !== 'image/webp') return entry;
+    const updated = await writeEntry(cacheKey, await putBlob(main), entry.provider, true);
+    await writeEntry(cacheKey + THUMB, await putBlob(await toWebp(original, WIDTH.thumb, 74)), entry.provider, true);
+    // The megabyte original is no longer referenced — stop paying to store it.
+    await del(entry.url, { token: blobToken() }).catch(() => undefined);
+    return updated;
+  } catch (err) {
+    logger.warn({ err: String(err), cacheKey }, 'optimizeStored failed');
+    return entry;
+  } finally {
+    await releaseLease(`opt:${cacheKey}`);
+  }
+}
+
+/** The card-sized copy of a cached image, or the image itself when it has none (small fallback JPEGs). */
+export async function thumbFor(cacheKey: string, entry: ImageEntry): Promise<string> {
+  const current = await optimizeStored(cacheKey, entry);
+  return (await getCached(cacheKey + THUMB))?.url ?? current.url;
+}
+
+/**
+ * A JPEG copy for link previews. Not every app that unfurls a shared link
+ * reads WebP, so the share image is kept in the one format they all do. Made
+ * on first request by re-encoding the stored image — no image model involved.
+ */
+export async function socialImageFor(cacheKey: string, entry: ImageEntry): Promise<string> {
+  const current = await optimizeStored(cacheKey, entry);
+  if (!/\.webp(\?|$)/i.test(current.url)) return current.url; // already a JPEG/PNG
+  const key = `${cacheKey}@og`;
+  const existing = await getCached(key);
+  if (existing) return existing.url;
+  try {
+    const sharp = await loadSharp();
+    const src = sharp ? await fetchImage(current.url) : null;
+    if (!sharp || !src) return current.url;
+    const buffer = await sharp(src.buffer).resize({ width: 1200, withoutEnlargement: true }).jpeg({ quality: 82, mozjpeg: true }).toBuffer();
+    return (await writeEntry(key, await putBlob({ buffer, mime: 'image/jpeg' }), current.provider, true)).url;
+  } catch (err) {
+    logger.warn({ err: String(err), cacheKey }, 'socialImageFor failed');
+    return current.url;
+  }
+}
+
+// ─── One generation per image ────────────────────────────────────────────────
+// The same image is often asked for twice at once (a recipe page requests its
+// hero through the API while its <img> fallback hits the public proxy; two
+// people open the same recipe). Without coordination both pay for it. A short
+// lease in Postgres lets one request generate while the others wait for its
+// result. It expires by itself if the holder dies.
+
+async function acquireLease(name: string, seconds: number): Promise<boolean> {
+  try {
+    return (await hitRateLimit(`lease:${name}`, seconds)) === 1;
+  } catch {
+    return true; // never let the coordination layer block generation
+  }
+}
+async function releaseLease(name: string): Promise<void> {
+  await query(`DELETE FROM rate_limits WHERE bucket = $1`, [`lease:${name}`]).catch(() => undefined);
+}
+/** Wait for another request's generation of `cacheKey` to land. */
+async function awaitOther(cacheKey: string, accept: (e: ImageEntry) => boolean, ms = 40_000): Promise<ImageEntry | null> {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    await sleep(1500);
+    const hit = await getCached(cacheKey);
+    if (hit && accept(hit)) return hit;
+  }
+  return getCached(cacheKey);
+}
+
+// When an upgrade attempt fails, stop trying for a while (per warm instance):
+// otherwise every view of a stand-in image waits on a generator that is down.
+let upgradesPausedUntil = 0;
+const pauseUpgrades = (): void => {
+  upgradesPausedUntil = Date.now() + 10 * 60 * 1000;
+};
+
+/** A cached stand-in that the real generator can now improve on. */
+const isUpgradable = (e: ImageEntry | null): boolean =>
+  !!e && e.provider !== 'gemini' && config.geminiEnabled && Date.now() >= upgradesPausedUntil;
 
 // ─── Public resolvers ────────────────────────────────────────────────────────
 
@@ -381,8 +580,8 @@ export async function getGlobalStepCorrection(): Promise<{ text: string; sig: st
   return value;
 }
 
-/** Return a cached Blob URL for `cacheKey` without generating anything. */
-export async function peekCachedImage(cacheKey: string): Promise<string | null> {
+/** Return the cached image for `cacheKey` (with who made it) without generating anything. */
+export async function peekCachedImage(cacheKey: string): Promise<ImageEntry | null> {
   try {
     await ensureTable();
     return await getCached(cacheKey);
@@ -391,65 +590,146 @@ export async function peekCachedImage(cacheKey: string): Promise<string | null> 
   }
 }
 
+/** True when `entry` is missing, or is a stand-in Gemini could now replace. */
+export const needsGeneration = (entry: ImageEntry | null): boolean => !entry || isUpgradable(entry);
+
 /**
- * Resolve a durable text-to-image URL for `cacheKey` (recipe hero): cache hit →
- * Gemini → server-side Pollinations → null. Always returns a Blob URL or null.
+ * Resolve a durable text-to-image entry for `cacheKey` (recipe hero): cache hit →
+ * Gemini → server-side Pollinations → null.
+ *
+ * `upgrade` re-makes a cached non-Gemini image when Gemini is available — used
+ * on the signed-in recipe page so heroes made by the fallback improve as
+ * they're viewed, without regenerating the whole catalogue at once.
  */
-export async function resolveGeneratedImage(cacheKey: string, prompt: string, size: Size = DEFAULT_SIZE): Promise<string | null> {
+export async function resolveGeneratedImage(
+  cacheKey: string,
+  prompt: string,
+  size: Size = DEFAULT_SIZE,
+  opts: { aspectRatio?: string; upgrade?: boolean } = {},
+): Promise<ImageEntry | null> {
   try {
     await ensureTable();
     const hit = await getCached(cacheKey);
-    if (hit) return hit;
+    const upgrading = !!opts.upgrade && isUpgradable(hit);
+    if (hit && !upgrading) return hit;
 
-    let img: Generated | null = null;
-    let provider = 'gemini';
-    if (config.geminiEnabled) img = await generateWithGemini(prompt);
-    if (!img) {
-      img = await generateFromPollinations(prompt, size, hashId(cacheKey));
-      provider = 'pollinations';
+    if (!(await acquireLease(cacheKey, 75))) {
+      return await awaitOther(cacheKey, (e) => !upgrading || e.provider === 'gemini');
     }
-    if (!img) return null;
-    return await uploadAndCache(cacheKey, img, provider);
+    try {
+      if (config.geminiEnabled) {
+        const img = await generateWithGemini(prompt, { aspectRatio: opts.aspectRatio });
+        if (img) return await uploadAndCache(cacheKey, img, 'gemini', { replace: upgrading, maxWidth: WIDTH.hero, thumb: true });
+        if (hit) {
+          pauseUpgrades(); // the upgrade didn't work out — keep what we had
+          return hit;
+        }
+      }
+      const fallback = await generateFromPollinations(prompt, size, hashId(cacheKey));
+      if (!fallback) return null;
+      return await uploadAndCache(cacheKey, fallback, 'pollinations', { maxWidth: WIDTH.hero });
+    } finally {
+      await releaseLease(cacheKey);
+    }
   } catch (err) {
     logger.warn({ err: String(err), cacheKey }, 'resolveGeneratedImage failed');
     return null;
   }
 }
 
+const KITCHEN_SET_KEY = 'kitchen-set:v1';
+
 /**
- * Resolve a step image, generated image-to-image against the recipe's hero
- * photo (via Gemini) so the series stays visually consistent. Falls back to
- * server-side Pollinations, then null.
+ * The one reference photo every step image is matched to: the guide's kitchen,
+ * empty, before any food arrives. Made once for the whole site (Gemini only),
+ * so every recipe's series shares a countertop, range, cookware and light.
+ */
+export async function resolveKitchenSet(): Promise<string | null> {
+  if (!config.geminiEnabled) return null;
+  try {
+    await ensureTable();
+    const hit = await getCached(KITCHEN_SET_KEY);
+    if (hit) return hit.url;
+    if (!(await acquireLease(KITCHEN_SET_KEY, 75))) return (await awaitOther(KITCHEN_SET_KEY, () => true))?.url ?? null;
+    try {
+      const img = await generateWithGemini(KITCHEN_SET_PROMPT, { aspectRatio: '3:2' });
+      // Stored small: it is only ever sent back to the model as a reference.
+      return img ? (await uploadAndCache(KITCHEN_SET_KEY, img, 'gemini', { maxWidth: WIDTH.reference })).url : null;
+    } finally {
+      await releaseLease(KITCHEN_SET_KEY);
+    }
+  } catch (err) {
+    logger.warn({ err: String(err) }, 'resolveKitchenSet failed');
+    return null;
+  }
+}
+
+/**
+ * Resolve one step photo.
+ *
+ * With Gemini: photographed against the shared kitchen-set reference (plus the
+ * recipe's own hero for the plating shot, and the previous attempt when the
+ * cook asked for a correction). If Gemini can't produce it, nothing is
+ * returned and nothing is cached — a wrong picture teaches the wrong thing, so
+ * the guide shows a retry instead of a stand-in.
+ *
+ * Without a Gemini key the keyless Pollinations generator is all there is; its
+ * images are cached as 'pollinations' and replaced once Gemini is configured.
  */
 export async function resolveStepImage(params: {
   cacheKey: string;
   stepPrompt: string;
-  anchorCacheKey: string;
-  anchorPrompt: string;
-}): Promise<string | null> {
+  /** Key of the recipe's hero image — attached to the plating shot when Gemini made it. */
+  heroCacheKey?: string;
+  plated?: boolean;
+  /** Earlier attempt to correct (feedback-driven regeneration). */
+  previousUrl?: string | null;
+  /** Generate even if this key is already cached (a new revision). */
+  force?: boolean;
+}): Promise<ImageEntry | null> {
   try {
     await ensureTable();
     const hit = await getCached(params.cacheKey);
-    if (hit) return hit;
+    if (hit && !params.force && !isUpgradable(hit)) return hit;
 
-    let img: Generated | null = null;
-    let provider = 'gemini';
-    if (config.geminiEnabled) {
-      // Lock the visual style to the recipe's hero dish photo.
-      let reference: InlineImage | null = null;
-      const anchorUrl = await resolveGeneratedImage(params.anchorCacheKey, params.anchorPrompt);
-      if (anchorUrl) reference = await fetchAsInline(anchorUrl);
-      const prompt = reference
-        ? `${params.stepPrompt}\n\nUse the attached reference photo ONLY to match visual style — the same kitchen, matte worktop material, cookware finish, colour palette and soft side-lighting direction — so this reads as one entry in a consistent step-by-step series. Do NOT copy the reference's plated-dish framing: compose a NEW, correct scene for THIS step (for a cooking step that means a pan or pot on the lit stovetop, for a prep step a bowl or cutting board). Keep every cooking-realism and photography rule above.`
-        : params.stepPrompt;
-      img = await generateWithGemini(prompt, reference ?? undefined);
+    if (!(await acquireLease(params.cacheKey, 75))) {
+      return await awaitOther(params.cacheKey, (e) => !isUpgradable(e));
     }
-    if (!img) {
-      img = await generateFromPollinations(params.stepPrompt, { width: 512, height: 340 }, hashId(params.cacheKey));
-      provider = 'pollinations';
+    try {
+      if (!config.geminiEnabled) {
+        const img = await generateFromPollinations(params.stepPrompt, { width: 768, height: 512 }, hashId(params.cacheKey));
+        return img ? await uploadAndCache(params.cacheKey, img, 'pollinations', { replace: !!hit, maxWidth: WIDTH.step }) : hit;
+      }
+
+      const kinds: ('set' | 'dish' | 'previous')[] = [];
+      const references: InlineImage[] = [];
+      const attach = async (kind: 'set' | 'dish' | 'previous', url: string | null | undefined): Promise<void> => {
+        const inline = url ? await fetchAsInline(url) : null;
+        if (inline) {
+          kinds.push(kind);
+          references.push(inline);
+        }
+      };
+      await attach('set', await resolveKitchenSet());
+      if (params.plated && params.heroCacheKey) {
+        const hero = await getCached(params.heroCacheKey);
+        if (hero?.provider === 'gemini') await attach('dish', hero.url);
+      }
+      await attach('previous', params.previousUrl);
+
+      const img = await generateWithGemini(params.stepPrompt + referenceLegend(kinds), {
+        references,
+        aspectRatio: '3:2',
+        model: config.geminiStepImageModel,
+      });
+      if (!img) {
+        if (hit) pauseUpgrades();
+        return hit && hit.provider === 'gemini' ? hit : null;
+      }
+      return await uploadAndCache(params.cacheKey, img, 'gemini', { replace: !!hit, maxWidth: WIDTH.step });
+    } finally {
+      await releaseLease(params.cacheKey);
     }
-    if (!img) return null;
-    return await uploadAndCache(params.cacheKey, img, provider);
   } catch (err) {
     logger.warn({ err: String(err), cacheKey: params.cacheKey }, 'resolveStepImage failed');
     return null;

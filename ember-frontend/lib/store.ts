@@ -88,8 +88,8 @@ export const useApp = create<AppState>((set, get) => ({
 
   refreshSavedCount: async () => {
     try {
-      const { recipes } = await recipeApi.list({ scope: 'saved' });
-      set({ savedCount: recipes.length });
+      const { count } = await recipeApi.savedCount();
+      set({ savedCount: count });
     } catch {
       /* ignore */
     }

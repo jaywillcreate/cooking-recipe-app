@@ -37,6 +37,12 @@ export const GET = route(async (req: NextRequest) => {
     );
   }
 
+  // The nav badge only needs the number — don't ship 200 full recipes for it.
+  if (sp.get('count') === '1') {
+    const [row] = await query<{ n: number }>(`SELECT count(*)::int AS n FROM recipes r WHERE ${where.join(' AND ')}`, params);
+    return json({ count: row?.n ?? 0 });
+  }
+
   const rows = await query<RecipeRow & { saved: boolean; ctags: string[]; user_photo: string | null }>(
     `SELECT r.*,
             EXISTS (SELECT 1 FROM saves s WHERE s.user_id = $1 AND s.recipe_id = r.id) AS saved,

@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_refresh_user ON refresh_tokens(user_id);
+-- Every session refresh looks a token up by its hash.
+CREATE INDEX IF NOT EXISTS idx_refresh_token_hash ON refresh_tokens(token_hash);
 
 CREATE TABLE IF NOT EXISTS profiles (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -260,7 +262,7 @@ CREATE TRIGGER trg_profiles_touch BEFORE UPDATE ON profiles FOR EACH ROW EXECUTE
 -- Existing databases predate the 'variant' ai_usage kind (secondary calls of a
 -- multi-variation create); refresh the check constraint idempotently.
 ALTER TABLE ai_usage DROP CONSTRAINT IF EXISTS ai_usage_kind_check;
-ALTER TABLE ai_usage ADD CONSTRAINT ai_usage_kind_check CHECK (kind IN ('create','daily','web','variant'));
+ALTER TABLE ai_usage ADD CONSTRAINT ai_usage_kind_check CHECK (kind IN ('create','daily','web','variant','guide'));
 
 -- ─── Profile dashboard: nutrition tracker, meal plan, Google Calendar ───────
 -- Also created lazily by ensureDashboardTables() in lib/server/db.ts so a
@@ -364,3 +366,23 @@ CREATE TABLE IF NOT EXISTS recipe_nutrition (
   algo_version  INTEGER NOT NULL DEFAULT 1
 );
 ALTER TABLE recipe_nutrition ADD COLUMN IF NOT EXISTS algo_version INTEGER NOT NULL DEFAULT 1;
+
+-- Email-confirmation links (single use, 48h). Mirrored at runtime by
+-- ensureTable() in lib/server/services/emailVerification.ts.
+CREATE TABLE IF NOT EXISTS email_verifications (
+  token_hash TEXT PRIMARY KEY,
+  user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Visual guide: one planned photo "shot" per method step, written once per
+-- recipe by the language model and reused for every step image. Mirrored at
+-- runtime by ensureTables() in lib/server/services/visualGuide.ts.
+CREATE TABLE IF NOT EXISTS step_shot_lists (
+  recipe_id   UUID PRIMARY KEY REFERENCES recipes(id) ON DELETE CASCADE,
+  version     INTEGER NOT NULL,
+  recipe_hash TEXT NOT NULL,
+  shots       JSONB NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

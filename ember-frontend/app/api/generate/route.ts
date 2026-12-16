@@ -1,8 +1,7 @@
 import { z } from 'zod';
 import { route, requireUser, readBody, json, HttpError } from '@/lib/server/http';
 import { query, queryOne } from '@/lib/server/db';
-import { assertUnderDailyLimit, generationsUsedToday } from '@/lib/server/services/usage';
-import { assertRateLimit } from '@/lib/server/services/rateLimit';
+import { assertGenerationAllowed, generationsUsedToday } from '@/lib/server/services/usage';
 import { generateRecipeVariants, type ProfileForPrompt } from '@/lib/server/services/ai';
 import { buildPreferenceHints, combineAllergies } from '@/lib/server/services/personalization';
 import { insertGeneratedRecipe, serializeRecipe } from '@/lib/server/services/recipes';
@@ -27,8 +26,7 @@ const schema = z.object({
 
 export const POST = route(async (req: NextRequest) => {
   const u = requireUser(req);
-  await assertRateLimit('gen:global', 60, 60, 'The kitchen is busy — try again shortly.');
-  await assertUnderDailyLimit(u.id);
+  await assertGenerationAllowed(u.id);
 
   const p = await queryOne<ProfileForPrompt & { allergens: string[] }>(
     `SELECT cuisines, diets, allergies, skill, goal, allergens FROM profiles WHERE user_id = $1`,

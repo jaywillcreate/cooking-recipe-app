@@ -13,19 +13,21 @@
     "seed": "tsx scripts/seed.ts",
     "create-admin": "tsx scripts/createAdmin.ts",
     "reset-password": "tsx scripts/resetPassword.ts",
-    "check:matching": "tsx scripts/checkNutritionMatching.ts"
+    "check:matching": "tsx scripts/checkNutritionMatching.ts",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.68.0",
     "@node-rs/argon2": "^2.0.2",
     "@vercel/blob": "^0.27.0",
     "jsonwebtoken": "^9.0.2",
-    "next": "14.2.15",
+    "next": "14.2.35",
     "pg": "^8.13.1",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "rss-parser": "^3.13.0",
     "server-only": "^0.0.1",
+    "sharp": "^0.35.6",
     "zod": "^3.24.1",
     "zustand": "^4.5.5"
   },
@@ -36,6 +38,8 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "dotenv": "^16.4.7",
+    "eslint": "^8.57.1",
+    "eslint-config-next": "14.2.35",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   }

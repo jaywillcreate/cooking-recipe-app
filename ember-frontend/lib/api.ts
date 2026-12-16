@@ -24,16 +24,36 @@ export class ApiError extends Error {
   }
 }
 
-async function refreshAccessToken(): Promise<boolean> {
-  try {
-    const res = await fetch(`${BASE}/api/auth/refresh`, { method: 'POST', credentials: 'include' });
-    if (!res.ok) return false;
-    const data = (await res.json()) as { accessToken: string };
-    accessToken = data.accessToken;
-    return true;
-  } catch {
-    return false;
+// One refresh at a time: the refresh token rotates on every use, so parallel
+// 401s must share a single call instead of racing each other for it.
+let refreshInFlight: Promise<boolean> | null = null;
+function refreshAccessToken(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = doRefresh().finally(() => {
+      refreshInFlight = null;
+    });
   }
+  return refreshInFlight;
+}
+
+async function doRefresh(): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${BASE}/api/auth/refresh`, { method: 'POST', credentials: 'include' });
+      if (res.ok) {
+        const data = (await res.json()) as { accessToken: string };
+        accessToken = data.accessToken;
+        return true;
+      }
+      // 409 = another tab rotated the token a moment ago and the browser now
+      // holds its replacement cookie — one retry picks that up.
+      if (res.status !== 409) return false;
+    } catch {
+      return false;
+    }
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return false;
 }
 
 interface ApiOpts {
@@ -77,6 +97,8 @@ export const authApi = {
   refresh: refreshAccessToken,
   logout: () => api('/api/auth/logout', { method: 'POST' }),
   me: () => api<{ user: User }>('/api/auth/me'),
+  sendVerification: () => api<{ result: 'sent' | 'already_verified' }>('/api/auth/verify/send', { method: 'POST' }),
+  verifyEmail: (token: string) => api<{ ok: boolean }>('/api/auth/verify', { body: { token } }),
 };
 
 export const profileApi = {
@@ -85,6 +107,8 @@ export const profileApi = {
   setAvatar: (avatarUrl: string | null) => api('/api/profile/avatar', { method: 'PUT', body: { avatarUrl } }),
   changePassword: (body: { currentPassword?: string; newPassword: string }) =>
     api('/api/profile/password', { body }),
+  /** Permanently delete the account and everything in it. */
+  deleteAccount: (body: { password?: string; confirmEmail?: string }) => api('/api/profile', { method: 'DELETE', body }),
 };
 
 /** External recipe found by the live web search (links out to the source). */
@@ -204,7 +228,10 @@ export const calendarApi = {
 
 export const recipeApi = {
   /** Personalized "Fresh from the kitchen" feed + live web finds. */
-  fresh: () => api<{ recipes: Recipe[]; web: WebRecipeLink[] }>('/api/recipes/fresh'),
+  fresh: (part?: 'recipes' | 'web') =>
+    api<{ recipes: Recipe[]; web: WebRecipeLink[] }>(`/api/recipes/fresh${part ? `?part=${part}` : ''}`),
+  /** How many recipes are in the cookbook — without downloading them. */
+  savedCount: () => api<{ count: number }>('/api/recipes?scope=saved&count=1'),
   list: (params: { scope?: string; q?: string; cuisine?: string } = {}) => {
     const qs = new URLSearchParams();
     if (params.scope) qs.set('scope', params.scope);
@@ -213,6 +240,8 @@ export const recipeApi = {
     return api<{ recipes: Recipe[] }>(`/api/recipes?${qs.toString()}`);
   },
   get: (id: string) => api<{ recipe: Recipe }>(`/api/recipes/${id}`),
+  /** Delete one of your own recipes (catalogue recipes can't be deleted). */
+  remove: (id: string) => api<{ ok: boolean }>(`/api/recipes/${id}`, { method: 'DELETE' }),
   rate: (id: string, stars: number) =>
     api<{ myStars: number; starsAvg: number | null; starsCount: number }>(`/api/recipes/${id}/rate`, { body: { stars } }),
   email: (id: string, body: { to: string; note?: string }) =>
@@ -282,7 +311,7 @@ export const photoApi = {
     api<{ url: string }>('/api/photos', { body: { dataUrl, target } }),
 };
 
-export type ImageProvider = 'gemini' | 'pollinations' | 'user';
+export type ImageProvider = 'gemini' | 'pollinations' | 'user' | 'none';
 export interface StepFeedback {
   tags?: string[];
   note?: string;
@@ -290,14 +319,16 @@ export interface StepFeedback {
 export const imagesApi = {
   /** Resolve a recipe hero (no stepIndex) or method-step image. */
   generate: (recipeId: string, stepIndex?: number) =>
-    api<{ url: string; provider: ImageProvider; rev?: number }>('/api/images/generate', {
+    api<{ url: string | null; provider: ImageProvider; rev?: number }>('/api/images/generate', {
       body: stepIndex === undefined ? { recipeId } : { recipeId, stepIndex },
     }),
   /** Regenerate a step image applying the user's feedback; returns the improved image. */
   regenerateStep: (recipeId: string, stepIndex: number, feedback: StepFeedback) =>
-    api<{ url: string; provider: ImageProvider; rev?: number; capped?: boolean }>('/api/images/generate', {
+    api<{ url: string | null; provider: ImageProvider; rev?: number; capped?: boolean }>('/api/images/generate', {
       body: { recipeId, stepIndex, regenerate: true, feedback },
     }),
+  /** Plan the recipe's step photos (once per recipe) before requesting them. Never throws for a missing plan. */
+  prepareGuide: (recipeId: string) => api<{ planned: boolean; provider: ImageProvider }>('/api/images/guide', { body: { recipeId } }),
   /** Record 👍/👎 feedback (with optional issue tags) on a step image. */
   feedback: (recipeId: string, stepIndex: number, vote: 1 | -1, tags?: string[], note?: string) =>
     api<{ ok: boolean }>('/api/images/feedback', { body: { recipeId, stepIndex, vote, tags, note } }),

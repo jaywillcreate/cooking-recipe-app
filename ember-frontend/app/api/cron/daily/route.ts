@@ -1,4 +1,4 @@
-import { route, json, unauthorized } from '@/lib/server/http';
+import { route, json, unauthorized, bearerMatches } from '@/lib/server/http';
 import { config } from '@/lib/server/config';
 import { runDailySweep } from '@/lib/server/services/daily';
 import type { NextRequest } from 'next/server';
@@ -14,8 +14,7 @@ export const maxDuration = 60;
  * Schedule is defined in vercel.json.
  */
 async function handler(req: NextRequest) {
-  const auth = req.headers.get('authorization');
-  if (!config.cronSecret || auth !== `Bearer ${config.cronSecret}`) throw unauthorized('Invalid cron secret');
+  if (!bearerMatches(req, config.cronSecret)) throw unauthorized('Invalid cron secret');
   const result = await runDailySweep();
   return json({ ok: true, ...result });
 }

@@ -1,10 +1,12 @@
 import { z } from 'zod';
-import { route, requireUser, readBody, json, badRequest, notFound } from '@/lib/server/http';
+import { route, requireUser, readBody, json, badRequest, notFound, clientIp } from '@/lib/server/http';
 import { queryOne } from '@/lib/server/db';
 import { serializeRecipeForUser } from '@/lib/server/services/recipes';
 import { assertRateLimit } from '@/lib/server/services/rateLimit';
 import { sendEmail, renderRecipeEmail, emailConfigured, type EmailableRecipe } from '@/lib/server/services/email';
 import { config } from '@/lib/server/config';
+import { assertMaySendEmail } from '@/lib/server/services/emailVerification';
+import { getPublicSlug, shareUrl } from '@/lib/server/services/sharing';
 import { logger } from '@/lib/server/logger';
 import type { NextRequest } from 'next/server';
 
@@ -24,8 +26,8 @@ export const POST = route(async (req: NextRequest, ctx: { params: { id: string }
   const recipeId = z.string().uuid().safeParse(ctx.params.id);
   if (!recipeId.success) throw notFound('Recipe not found');
 
-  // Cap outbound email per user so this can't be used as a spam relay.
-  await assertRateLimit(`email:${u.id}`, 20, 86400, 'Daily email limit reached. Try again tomorrow.');
+  // Only accounts with a confirmed address may send mail to other people.
+  await assertMaySendEmail(u.id);
 
   const { to, note } = await readBody(req, schema);
   const recipients = Array.from(
@@ -35,6 +37,11 @@ export const POST = route(async (req: NextRequest, ctx: { params: { id: string }
   if (recipients.length > MAX_RECIPIENTS) throw badRequest(`You can email up to ${MAX_RECIPIENTS} people at once.`);
   const invalid = recipients.filter((e) => !EMAIL_RE.test(e));
   if (invalid.length) throw badRequest(`Not a valid email: ${invalid[0]}`);
+
+  // Cap outbound email so this can't be used as a spam relay — counted per
+  // recipient (not per request), per account and per source address.
+  await assertRateLimit(`email:${u.id}`, 20, 86400, 'Daily email limit reached. Try again tomorrow.', recipients.length);
+  await assertRateLimit(`email:ip:${clientIp(req)}`, 60, 86400, 'Daily email limit reached. Try again tomorrow.', recipients.length);
 
   const r = await serializeRecipeForUser(u.id, recipeId.data);
   if (!r) throw notFound('Recipe not found');
@@ -53,7 +60,10 @@ export const POST = route(async (req: NextRequest, ctx: { params: { id: string }
     steps: (r.steps as string[]) ?? [],
     image: (r.photo as string | null) ?? placeholderImage(String(r.title), String(r.cuisine), recipeId.data),
   };
-  const viewUrl = `${config.publicOrigin}/recipe/${recipeId.data}`;
+  // /recipe/<id> only opens for the owner. Link recipients to the public page
+  // when the recipe has one; otherwise to the site (the email carries the full recipe).
+  const slug = await getPublicSlug(recipeId.data).catch(() => null);
+  const viewUrl = slug ? shareUrl(slug) : config.publicOrigin;
   const mail = renderRecipeEmail(recipe, sender?.name ?? '', note, viewUrl);
 
   let sent = 0;

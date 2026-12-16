@@ -51,6 +51,9 @@ export interface Profile {
   targetCarbs: number;
   targetFat: number;
   hasPassword: boolean;
+  emailVerified?: boolean;
+  /** True when mail to/from this account is paused until the address is confirmed. */
+  emailVerificationRequired?: boolean;
 }
 
 export type MealSlot = 'breakfast' | 'lunch' | 'dinner' | 'snack';

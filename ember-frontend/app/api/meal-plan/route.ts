@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import { route, requireUser, readBody, json, badRequest } from '@/lib/server/http';
+import { route, requireUser, readBody, json, badRequest, notFound } from '@/lib/server/http';
 import { query, queryOne, ensureDashboardTables } from '@/lib/server/db';
+import { getVisibleRecipe } from '@/lib/server/services/recipes';
 import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
@@ -12,7 +13,7 @@ const SELECT_ENTRY = `
          COALESCE(NULLIF(m.title, ''), r.title, '') AS "title", m.notes,
          r.nutrition AS "nutrition",
          (m.gcal_event_id IS NOT NULL) AS "synced"
-    FROM meal_plans m LEFT JOIN recipes r ON r.id = m.recipe_id`;
+    FROM meal_plans m LEFT JOIN recipes r ON r.id = m.recipe_id AND (r.owner_id IS NULL OR r.owner_id = m.user_id)`;
 
 /** Meal plan entries for a date range (inclusive) — one week by default. */
 export const GET = route(async (req: NextRequest) => {
@@ -43,6 +44,7 @@ const upsertSchema = z
 export const POST = route(async (req: NextRequest) => {
   const u = requireUser(req);
   const body = await readBody(req, upsertSchema);
+  if (body.recipeId && !(await getVisibleRecipe(u.id, body.recipeId))) throw notFound('Recipe not found');
   await ensureDashboardTables();
   const row = await queryOne<{ id: string }>(
     `INSERT INTO meal_plans (user_id, plan_date, slot, recipe_id, title, notes)

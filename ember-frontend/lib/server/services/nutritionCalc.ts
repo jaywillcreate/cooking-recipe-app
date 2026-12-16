@@ -90,7 +90,7 @@ export function ensureNutritionTable(): Promise<void> {
  * and recalculated on next read — otherwise a fix only ever reaches recipes
  * nobody had looked at yet, and the ones people actually use stay wrong.
  */
-export const ALGO_VERSION = 3;
+export const ALGO_VERSION = 4;
 
 const round1 = (n: number): number => Math.round(n * 10) / 10;
 

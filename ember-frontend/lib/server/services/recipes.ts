@@ -1,4 +1,5 @@
 import 'server-only';
+import type { PoolClient } from 'pg';
 import { query, queryOne } from '../db';
 import { CUISINE_ACCENTS, type GeneratedRecipe } from '../recipeSchema';
 import { getStarSummary } from './ratings';
@@ -63,17 +64,18 @@ export async function insertGeneratedRecipe(
   origin: 'ai' | 'web' | 'daily',
   g: GeneratedRecipe,
   source?: string,
+  /** Pass a transaction's client to make this insert part of it. */
+  client?: PoolClient,
 ): Promise<RecipeRow> {
   const time = g.time || `${g.mins} min`;
-  const row = await queryOne<RecipeRow>(
-    `INSERT INTO recipes
+  const sql = `INSERT INTO recipes
        (owner_id, origin, title, cuisine, mins, time_label, difficulty, rating,
         reviews, description, tags, ingredients, steps, nutrition, source)
      VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,0,$8,$9,$10,$11,$12,$13)
-     RETURNING *`,
-    [ownerId, origin, g.title, g.cuisine, g.mins, time, g.difficulty, g.desc, g.tags, g.ingredients, g.steps, JSON.stringify(g.nutrition), source ?? null],
-  );
-  return row!;
+     RETURNING *`;
+  const params = [ownerId, origin, g.title, g.cuisine, g.mins, time, g.difficulty, g.desc, g.tags, g.ingredients, g.steps, JSON.stringify(g.nutrition), source ?? null];
+  if (client) return (await client.query<RecipeRow>(sql, params)).rows[0]!;
+  return (await queryOne<RecipeRow>(sql, params))!;
 }
 
 export async function getVisibleRecipe(userId: string, recipeId: string): Promise<RecipeRow | null> {

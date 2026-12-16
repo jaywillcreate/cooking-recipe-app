@@ -7,20 +7,26 @@ import { tooMany } from '../http';
  * serverless instances (an in-memory limiter would reset every cold start).
  * Returns the current count; caller decides. Atomic via a single upsert.
  */
-export async function hitRateLimit(bucket: string, windowSeconds: number): Promise<number> {
+export async function hitRateLimit(bucket: string, windowSeconds: number, amount = 1): Promise<number> {
   const row = await queryOne<{ count: number }>(
     `INSERT INTO rate_limits (bucket, count, reset_at)
-       VALUES ($1, 1, now() + ($2 || ' seconds')::interval)
+       VALUES ($1, $3, now() + ($2 || ' seconds')::interval)
      ON CONFLICT (bucket) DO UPDATE SET
-       count    = CASE WHEN rate_limits.reset_at < now() THEN 1 ELSE rate_limits.count + 1 END,
+       count    = CASE WHEN rate_limits.reset_at < now() THEN $3 ELSE rate_limits.count + $3 END,
        reset_at = CASE WHEN rate_limits.reset_at < now() THEN now() + ($2 || ' seconds')::interval ELSE rate_limits.reset_at END
      RETURNING count`,
-    [bucket, String(windowSeconds)],
+    [bucket, String(windowSeconds), amount],
   );
-  return row?.count ?? 1;
+  return row?.count ?? amount;
 }
 
-export async function assertRateLimit(bucket: string, limit: number, windowSeconds: number, message?: string): Promise<void> {
-  const count = await hitRateLimit(bucket, windowSeconds);
+export async function assertRateLimit(
+  bucket: string,
+  limit: number,
+  windowSeconds: number,
+  message?: string,
+  amount = 1,
+): Promise<void> {
+  const count = await hitRateLimit(bucket, windowSeconds, amount);
   if (count > limit) throw tooMany(message ?? 'Too many requests — try again shortly.');
 }

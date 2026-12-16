@@ -1,9 +1,11 @@
 'use server';
 import { redirect } from 'next/navigation';
+import { headers } from 'next/headers';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
 import { query, queryOne } from '@/lib/server/db';
-import { verifyPassword } from '@/lib/server/services/auth';
+import { verifyPassword, revokeAllRefreshTokens, DUMMY_PASSWORD_HASH } from '@/lib/server/services/auth';
+import { hitRateLimit } from '@/lib/server/services/rateLimit';
 import { readAdminSession, setAdminSession, clearAdminSession } from '@/lib/server/adminSession';
 
 async function audit(actorId: string | null, action: string, target: string | null, detail: object) {
@@ -21,11 +23,23 @@ export async function adminLogin(formData: FormData): Promise<void> {
     .safeParse({ email: formData.get('email'), password: formData.get('password') });
   if (!parsed.success) redirect('/admin/login?error=1');
 
+  // Throttle guessing per source address and per targeted account (15-minute window).
+  const ip = headers().get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+  const [byIp, byEmail] = await Promise.all([
+    hitRateLimit(`adminlogin:ip:${ip}`, 900),
+    hitRateLimit(`adminlogin:email:${parsed.data.email.toLowerCase()}`, 900),
+  ]);
+  if (byIp > 10 || byEmail > 10) {
+    await audit(null, 'admin_login_throttled', parsed.data.email, { ip });
+    redirect('/admin/login?error=1');
+  }
+
   const user = await queryOne<{ id: string; email: string; password_hash: string; role: string; status: string }>(
     `SELECT id, email, password_hash, role, status FROM users WHERE email = $1`,
     [parsed.data.email],
   );
-  const ok = user ? await verifyPassword(user.password_hash, parsed.data.password) : false;
+  // Always run a verify so a missing account doesn't answer faster than a wrong password.
+  const ok = await verifyPassword(user?.password_hash || DUMMY_PASSWORD_HASH, parsed.data.password);
   if (!user || !ok || user.role !== 'admin' || user.status !== 'active') {
     await audit(user?.id ?? null, 'admin_login_failed', parsed.data.email, {});
     redirect('/admin/login?error=1');
@@ -47,7 +61,9 @@ export async function setUserStatus(formData: FormData): Promise<void> {
   const id = z.string().uuid().parse(formData.get('id'));
   const status = z.enum(['active', 'suspended']).parse(formData.get('status'));
   if (id === session.sub) return; // never suspend yourself
-  await query(`UPDATE users SET status = $1 WHERE id = $2 AND role <> 'admin'`, [status, id]);
+  const changed = await query(`UPDATE users SET status = $1 WHERE id = $2 AND role <> 'admin' RETURNING id`, [status, id]);
+  // A suspended account must not keep refreshing its session.
+  if (status === 'suspended' && changed.length) await revokeAllRefreshTokens(id);
   await audit(session.sub, 'user_status_change', id, { status });
   revalidatePath('/admin/users');
 }

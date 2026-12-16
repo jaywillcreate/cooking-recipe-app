@@ -58,6 +58,12 @@ const SYNONYMS: Record<string, string> = {
   'crème fraîche': 'sour cream',
   'romano bean': 'beans, snap',
   'cos lettuce': 'lettuce, cos or romaine',
+  corn: 'corn, sweet, yellow, raw',
+  'sweet corn': 'corn, sweet, yellow, raw',
+  sweetcorn: 'corn, sweet, yellow, raw',
+  'corn kernel': 'corn, sweet, yellow, raw',
+  cumin: 'spices, cumin seed',
+  'ground cumin': 'spices, cumin seed',
 };
 
 /**

@@ -2,15 +2,12 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { queryOne } from '@/lib/server/db';
 import { assertRateLimit } from '@/lib/server/services/rateLimit';
-import { peekCachedImage, resolveGeneratedImage, testBlobWrite, blobToken } from '@/lib/server/services/images';
-import { config } from '@/lib/server/config';
+import { peekCachedImage, resolveGeneratedImage, optimizeStored, thumbFor, socialImageFor, type ImageEntry } from '@/lib/server/services/images';
 import { clientIp } from '@/lib/server/http';
-import { recipeImagePrompt, hashId, accentFor } from '@/lib/tokens';
+import { recipeImagePrompt, hashId, accentFor, HERO_CACHE_VERSION } from '@/lib/tokens';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 45;
-
-const CACHE_VERSION = 'v3';
 
 /**
  * Public image proxy for a recipe's dish photo. Browsers hit THIS (same-origin,
@@ -25,47 +22,35 @@ const CACHE_VERSION = 'v3';
  * — gated only by an IP rate limit. It never exposes user-uploaded photos.
  */
 export async function GET(req: NextRequest, { params }: { params: { id: string } }): Promise<Response> {
-  // ?debug=1 reports the deployed image-pipeline state (no secret values) and
-  // runs a live Blob write, so the exact failure is visible from the outside.
-  if (req.nextUrl.searchParams.get('debug') === '1') {
-    const blobTokenNames = Object.keys(process.env).filter((k) => k.endsWith('BLOB_READ_WRITE_TOKEN'));
-    const allBlobEnvNames = Object.keys(process.env).filter((k) => /BLOB/i.test(k));
-    const blobWriteTest = await testBlobWrite();
-    return NextResponse.json({
-      geminiEnabled: config.geminiEnabled,
-      geminiModel: config.geminiImageModel,
-      hasBlobToken: !!blobToken(),
-      blobTokenCount: blobTokenNames.length,
-      blobTokenNames,
-      allBlobEnvNames,
-      blobWriteTest,
-    });
-  }
-
   const id = z.string().uuid().safeParse(params.id);
   if (!id.success) return placeholder('American');
 
   try {
-    const recipe = await queryOne<{ title: string; cuisine: string }>(
-      `SELECT title, cuisine FROM recipes WHERE id = $1`,
+    const recipe = await queryOne<{ title: string; cuisine: string; description: string | null }>(
+      `SELECT title, cuisine, description FROM recipes WHERE id = $1`,
       [id.data],
     );
     if (!recipe) return placeholder('American');
 
-    // Social crawlers want a wide 1200×630 frame; cards want the light 600×400.
-    // Separate cache keys so one never overwrites the other.
-    const og = req.nextUrl.searchParams.get('og') === '1';
-    const size = og ? { width: 1200, height: 630 } : { width: 600, height: 400 };
-    const cacheKey = `recipe:${id.data}:${og ? 'og:' : ''}${CACHE_VERSION}`;
+    // One 16:9 image serves the page hero, cards and social previews (it used
+    // to be generated twice — once more for the 1200×630 share image). Cards
+    // ask for `?s=thumb` and get a ~512px copy instead of the full frame.
+    const thumb = req.nextUrl.searchParams.get('s') === 'thumb';
+    const social = req.nextUrl.searchParams.get('og') === '1';
+    const variant = async (e: ImageEntry): Promise<string> =>
+      thumb ? thumbFor(cacheKey, e) : social ? socialImageFor(cacheKey, e) : (await optimizeStored(cacheKey, e)).url;
+    const size = { width: 1024, height: 576 };
+    const cacheKey = `recipe:${id.data}:${HERO_CACHE_VERSION}`;
 
     // Fast path: already generated → redirect straight to the CDN.
     const cached = await peekCachedImage(cacheKey);
-    if (cached) return redirectToImage(cached);
+    if (cached) return redirectToImage(await variant(cached));
 
     // Cache miss → generate once (rate-limited per IP as a spend/abuse guard).
     await assertRateLimit(`imgproxy:${clientIp(req)}`, 120, 3600, 'Image rate limit');
-    const url = await resolveGeneratedImage(cacheKey, recipeImagePrompt(recipe.title, recipe.cuisine), size);
-    return url ? redirectToImage(url) : placeholder(recipe.cuisine, size);
+    const entry = await resolveGeneratedImage(cacheKey, recipeImagePrompt(recipe.title, recipe.cuisine, recipe.description), size, { aspectRatio: '16:9' });
+    if (!entry) return placeholder(recipe.cuisine, size);
+    return redirectToImage(await variant(entry));
   } catch {
     return placeholder('American');
   }

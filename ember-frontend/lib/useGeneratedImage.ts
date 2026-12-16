@@ -5,46 +5,81 @@ import { imagesApi } from './api';
 interface Opts {
   stepIndex?: number;
   /**
-   * When false, the request is held. Step images pass the hero's readiness here
-   * so the anchor image is generated & cached first — then every step resolves
-   * against that one hero, keeping the series visually consistent (and avoiding
-   * duplicate anchor generations).
+   * When false, the request is held. Step images pass the guide's readiness
+   * here so the hero and the shot plan exist before any step is requested.
    */
   enabled?: boolean;
 }
 
+// A visual guide asks for a dozen photos at once. Let a few run at a time so
+// the image provider isn't hit with all of them in the same second (which is
+// when it starts refusing requests) and the first steps arrive first.
+const MAX_PARALLEL_STEPS = 4;
+let running = 0;
+const waiting: (() => void)[] = [];
+function acquire(): Promise<void> {
+  if (running < MAX_PARALLEL_STEPS) {
+    running++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => waiting.push(resolve));
+}
+function release(): void {
+  const next = waiting.shift();
+  if (next) next();
+  else running--;
+}
+
 /**
  * Resolve the image for a recipe hero (omit `stepIndex`) or a method step.
- * Starts from the keyless Pollinations `fallbackUrl` (instant), then swaps in
- * the Gemini "Nano Banana" Blob URL once /api/images resolves it. `ready` flips
- * true when the endpoint has responded (success or not) — callers that prefer a
- * skeleton over the fallback can gate on it.
+ *
+ * Hero: starts from `fallbackUrl` (the same-origin image proxy) and swaps in
+ * the generated image once /api/images/generate resolves it.
+ * Step: there is no stand-in — `empty` is true when no photo could be made,
+ * and `retry()` asks again.
+ *
+ * `ready` flips true when the endpoint has responded (success or not).
  */
-export function useGeneratedImage(recipeId: string, fallbackUrl: string, opts: Opts = {}): { url: string; ready: boolean } {
+export function useGeneratedImage(
+  recipeId: string,
+  fallbackUrl: string,
+  opts: Opts = {},
+): { url: string; ready: boolean; empty: boolean; retry: () => void } {
   const { stepIndex, enabled = true } = opts;
+  const isStep = stepIndex !== undefined;
   const [url, setUrl] = useState(fallbackUrl);
   const [ready, setReady] = useState(false);
+  const [empty, setEmpty] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let alive = true;
     setReady(false);
+    setEmpty(false);
     setUrl(fallbackUrl);
     if (!recipeId || !enabled) return;
-    imagesApi
-      .generate(recipeId, stepIndex)
-      .then((r) => {
-        if (alive && r?.url) setUrl(r.url);
-      })
-      .catch(() => {
-        /* keep the fallback */
-      })
-      .finally(() => {
+
+    (async () => {
+      if (isStep) await acquire();
+      try {
+        if (!alive) return;
+        const r = await imagesApi.generate(recipeId, stepIndex);
+        if (!alive) return;
+        if (r?.url) setUrl(r.url);
+        else if (isStep) setEmpty(true);
+      } catch {
+        // Hero keeps its fallback; a step has nothing to fall back to.
+        if (alive && isStep) setEmpty(true);
+      } finally {
+        if (isStep) release();
         if (alive) setReady(true);
-      });
+      }
+    })();
+
     return () => {
       alive = false;
     };
-  }, [recipeId, stepIndex, fallbackUrl, enabled]);
+  }, [recipeId, stepIndex, isStep, fallbackUrl, enabled, attempt]);
 
-  return { url, ready };
+  return { url, ready, empty, retry: () => setAttempt((n) => n + 1) };
 }

@@ -1,4 +1,4 @@
-import { route, json, unauthorized } from '@/lib/server/http';
+import { route, json, unauthorized, bearerMatches } from '@/lib/server/http';
 import { config } from '@/lib/server/config';
 import { refreshCulinaryGuidance } from '@/lib/server/services/culinaryAgent';
 import type { NextRequest } from 'next/server';
@@ -12,8 +12,7 @@ export const maxDuration = 60;
  * guidance block that recipe generation folds into its prompts.
  */
 async function handler(req: NextRequest) {
-  const auth = req.headers.get('authorization');
-  if (!config.cronSecret || auth !== `Bearer ${config.cronSecret}`) throw unauthorized('Invalid cron secret');
+  if (!bearerMatches(req, config.cronSecret)) throw unauthorized('Invalid cron secret');
   return json(await refreshCulinaryGuidance());
 }
 

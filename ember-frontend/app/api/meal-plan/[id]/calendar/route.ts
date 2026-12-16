@@ -6,11 +6,13 @@ import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLOT_LABEL: Record<string, string> = { breakfast: 'Breakfast', lunch: 'Lunch', dinner: 'Dinner', snack: 'Snack' };
 
 /** Push one meal-plan entry to the user's Google Calendar. */
 export const POST = route(async (req: NextRequest, ctx: { params: { id: string } }) => {
   const u = requireUser(req);
+  if (!UUID_RE.test(ctx.params.id)) throw notFound('Plan entry not found');
   await ensureDashboardTables();
   const entry = await queryOne<{
     id: string;
@@ -24,7 +26,7 @@ export const POST = route(async (req: NextRequest, ctx: { params: { id: string }
     `SELECT m.id, to_char(m.plan_date, 'YYYY-MM-DD') AS "date", m.slot, m.recipe_id AS "recipeId",
             COALESCE(NULLIF(m.title, ''), r.title, '') AS "title", m.notes, p.timezone
        FROM meal_plans m
-       LEFT JOIN recipes r ON r.id = m.recipe_id
+       LEFT JOIN recipes r ON r.id = m.recipe_id AND (r.owner_id IS NULL OR r.owner_id = m.user_id)
        JOIN profiles p ON p.user_id = m.user_id
       WHERE m.id = $1 AND m.user_id = $2`,
     [ctx.params.id, u.id],

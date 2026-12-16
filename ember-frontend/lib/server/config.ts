@@ -55,6 +55,10 @@ export const config = {
     return req('DATABASE_URL');
   },
   pgSsl: (process.env.PGSSLMODE ?? 'require') === 'require',
+  // Set PGSSL_VERIFY=true to also verify the database's TLS certificate
+  // (recommended once you've confirmed your provider's chain validates —
+  // without it the connection is encrypted but the server isn't authenticated).
+  pgSslVerify: process.env.PGSSL_VERIFY === 'true',
 
   get jwtAccessSecret(): string {
     return req('JWT_ACCESS_SECRET');
@@ -78,19 +82,36 @@ export const config = {
 
   genDailyLimit: parseInt(process.env.GEN_DAILY_LIMIT ?? '25', 10),
 
-  // Gemini 2.5 Flash Image ("Nano Banana") for higher-quality recipe & step
-  // imagery. Optional — when GEMINI_API_KEY is unset, imagery falls back to the
-  // keyless Pollinations generator. GOOGLE_AI_API_KEY is accepted as an alias.
+  // Gemini native image generation ("Nano Banana") for recipe & step imagery.
+  // Optional — when GEMINI_API_KEY is unset, imagery falls back to the keyless
+  // Pollinations generator. GOOGLE_AI_API_KEY is accepted as an alias.
   get geminiApiKey(): string | undefined {
     return process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY;
   },
-  geminiImageModel: process.env.GEMINI_IMAGE_MODEL ?? 'gemini-2.5-flash-image',
+  // Default: Nano Banana 3, Google's current recommended image model (replaces
+  // the legacy gemini-2.5-flash-image this app launched on). Override with
+  // GEMINI_IMAGE_MODEL — e.g. gemini-nano-banana-2.1 or gemini-3.1-flash-lite-image
+  // for cheaper/faster output.
+  geminiImageModel: process.env.GEMINI_IMAGE_MODEL ?? 'gemini-nano-banana-3',
+  // Step photos are most of the image bill (a dozen per recipe against one
+  // hero). Point this at a cheaper model to cut that without touching heroes;
+  // unset, steps use the model above.
+  get geminiStepImageModel(): string {
+    return process.env.GEMINI_STEP_IMAGE_MODEL || this.geminiImageModel;
+  },
+  // Output resolution tier (1K | 2K | 4K | 8K — uppercase K). 1K is the cheapest
+  // tier and already sharper than the hero slot needs.
+  geminiImageSize: process.env.GEMINI_IMAGE_SIZE ?? '1K',
+  // MINIMAL | MEDIUM | HIGH. Minimal keeps a food photo inside the 45s function
+  // window; raise it only if you also raise the route timeouts.
+  geminiThinkingLevel: process.env.GEMINI_IMAGE_THINKING ?? 'MINIMAL',
   get geminiEnabled(): boolean {
     return !!(process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY);
   },
   // Per-user daily cap on Gemini image generations — a safety valve on spend
-  // (each image ≈ $0.039). Cached images don't count against this.
-  geminiImageDailyLimit: parseInt(process.env.GEMINI_IMAGE_DAILY_LIMIT ?? '150', 10),
+  // (billed per image in output tokens; check current pricing for the model
+  // above). Cached images don't count against this.
+  geminiImageDailyLimit: parseInt(process.env.GEMINI_IMAGE_DAILY_LIMIT ?? '60', 10),
 
   // Pollinations image fallback (used server-side, cached to Blob). Optional
   // token/referrer lift the anonymous per-IP rate limit — register at
@@ -113,6 +134,11 @@ export const config = {
   brevoApiKey: process.env.BREVO_API_KEY,
 
   cronSecret: process.env.CRON_SECRET,
+
+  // Accounts created on/after this date must confirm their email address
+  // before the app will send mail on their behalf or to them (older accounts
+  // are grandfathered so nothing changes for them). ISO date/timestamp.
+  emailVerificationSince: process.env.EMAIL_VERIFICATION_SINCE ?? '2026-12-17T00:00:00Z',
 
   // Google OAuth ("Sign in with Google"). Optional — the button/routes are
   // active only when both are set.

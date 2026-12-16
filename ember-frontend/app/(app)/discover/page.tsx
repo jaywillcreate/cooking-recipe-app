@@ -4,7 +4,7 @@ import { useRouter } from 'next/navigation';
 import { recipeApi, sitesApi, dailyApi, cookbookApi, ApiError, type WebRecipeLink } from '@/lib/api';
 import { useApp } from '@/lib/store';
 import type { Recipe } from '@/lib/types';
-import { C, mono, todayLabel, recipeImageUrl } from '@/lib/tokens';
+import { C, mono, todayLabel, recipeImageUrl, recipeThumbUrl } from '@/lib/tokens';
 import { RecipeCard } from '@/components/RecipeCard';
 import { Spinner } from '@/components/Spinner';
 import { CuisineChips } from '@/components/CuisineChips';
@@ -70,7 +70,7 @@ export default function DiscoverPage() {
   const sparkItems = useMemo<SparkItem[]>(
     () => [
       ...webRecipes.map((w) => ({
-        key: `r-${w.id}`, title: w.title, snippet: w.desc || undefined, image: recipeImageUrl(w),
+        key: `r-${w.id}`, title: w.title, snippet: w.desc || undefined, image: recipeThumbUrl(w),
         source: w.source ?? '', href: `/recipe/${w.id}`, external: false, following: true,
       })),
       ...webFinds.map((w) => ({
@@ -95,13 +95,15 @@ export default function DiscoverPage() {
   useEffect(() => {
     (async () => {
       try {
-        const [daily, fresh] = await Promise.all([dailyApi.today(), recipeApi.fresh()]);
+        // The catalogue comes back in one fast query; the live web finds need a
+        // round of RSS fetches, so they load on their own and fill in after.
+        void recipeApi.fresh('web').then((r) => setWebFinds(r.web)).catch(() => undefined);
+        const [daily, fresh] = await Promise.all([dailyApi.today(), recipeApi.fresh('recipes')]);
         const featured = fresh.recipes.find((r) => r.title.includes('Miso Salmon')) ?? fresh.recipes[0] ?? null;
         const h = daily.daily ?? featured;
         setHero(h);
         setHeroSaved(h?.saved ?? false);
         setFreshRecipes(fresh.recipes);
-        setWebFinds(fresh.web);
         setRecipes(fresh.recipes);
         await loadWeb();
       } finally {

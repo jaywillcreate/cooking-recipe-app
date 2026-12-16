@@ -112,7 +112,7 @@ export default async function PublicRecipePage({ params }: Props) {
 
   return (
     <div style={{ minHeight: '100vh', background: C.bg, color: C.ink, display: 'flex', flexDirection: 'column' }}>
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd).replace(/</g, '\\u003c') }} />
 
       {/* Public header — a way in, not the app's nav */}
       <header style={{ borderBottom: `1px solid ${C.line}`, background: C.surface }}>
