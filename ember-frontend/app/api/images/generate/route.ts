@@ -4,7 +4,6 @@ import { assertRateLimit, hitRateLimit, peekRateLimit } from '@/lib/server/servi
 import { getVisibleRecipe } from '@/lib/server/services/recipes';
 import {
   peekCachedImage,
-  needsGeneration,
   resolveGeneratedImage,
   resolveStepImage,
   optimizeStored,
@@ -16,7 +15,7 @@ import {
 } from '@/lib/server/services/images';
 import { getShotList } from '@/lib/server/services/visualGuide';
 import { config } from '@/lib/server/config';
-import { recipeImagePrompt, stepImagePrompt, analyzeStep, pollinationsUrl, hashId, HERO_CACHE_VERSION, STEP_CACHE_VERSION } from '@/lib/tokens';
+import { recipeImagePrompt, stepImagePrompt, analyzeStep, HERO_CACHE_VERSION, STEP_CACHE_VERSION } from '@/lib/tokens';
 import { shotPrompt, shotBrief, heroBrief } from '@/lib/stepShots';
 import type { NextRequest } from 'next/server';
 
@@ -78,23 +77,15 @@ export const POST = route(async (req: NextRequest) => {
   if (stepIndex === undefined) {
     if (recipe.photo_url) return json({ url: recipe.photo_url, provider: 'user' });
     const cached = await peekCachedImage(anchorCacheKey);
-    // A hero made by the fallback generator is upgraded here, one viewed
-    // recipe at a time, once Gemini is available.
-    if (cached && !needsGeneration(cached)) return json(await optimizeStored(anchorCacheKey, cached));
-    // Over the daily cap: keep showing the image we have rather than erroring.
-    if (cached) {
-      const capped = await spendGuard(u).then(() => false, () => true);
-      if (capped) return json(cached);
-    } else {
-      await spendGuard(u);
-    }
-    const entry = await resolveGeneratedImage(anchorCacheKey, anchorPrompt, { width: 1024, height: 576 }, {
+    if (cached) return json(await optimizeStored(anchorCacheKey, cached));
+    await spendGuard(u);
+    const entry = await resolveGeneratedImage(anchorCacheKey, anchorPrompt, {
       aspectRatio: '16:9',
-      upgrade: true,
       check: { kind: 'hero', brief: heroBrief(recipe.title, recipe.cuisine, recipe.description), userId: u.id },
     });
     await countMade(u, entry?.generations ?? 0);
-    if (!entry) return json({ url: `/api/img/recipe/${recipeId}`, provider: 'pollinations' });
+    // No image yet: the page keeps its tinted placeholder.
+    if (!entry) return json({ url: null, provider: 'none' });
     const { generations: _g, ...served } = entry;
     return json(served);
   }
@@ -132,16 +123,11 @@ export const POST = route(async (req: NextRequest) => {
   let { rev, correction } = await getImageRevision(revKey).catch(() => ({ rev: 0, correction: null as string | null }));
   const keyFor = (r: number): string => (r > 0 ? `${revKey}${planPart}#r${r}` : `${baseKey}${planPart}`);
 
-  // Without Gemini the only generator is Pollinations; if even its server-side
-  // fetch fails, hand the browser the direct URL (the old behaviour).
-  const lastResort = (key: string): string | null =>
-    config.geminiEnabled ? null : pollinationsUrl(groundedBase, 768, 512, hashId(key));
-
   if (regenerate) {
     // Serve the current best once the revision cap is hit, rather than spend more.
     if (rev >= MAX_REVISIONS) {
       const cur = await peekCachedImage(keyFor(rev));
-      return json({ url: cur?.url ?? lastResort(keyFor(rev)), provider: cur?.provider ?? 'none', rev, capped: true });
+      return json({ url: cur?.url ?? null, provider: cur?.provider ?? 'none', rev, capped: true });
     }
     correction = buildCorrection(feedback?.tags ?? [], feedback?.note, correction);
     rev += 1;
@@ -157,7 +143,7 @@ export const POST = route(async (req: NextRequest) => {
 
   // Normal load: serve the cache. Regeneration always generates the new revision.
   const cached = regenerate ? null : await peekCachedImage(effectiveKey);
-  if (cached && !needsGeneration(cached)) return json({ ...cached, rev });
+  if (cached) return json({ ...cached, rev });
 
   await spendGuard(u);
   // A correction edits the previous attempt rather than starting from nothing.
@@ -174,6 +160,5 @@ export const POST = route(async (req: NextRequest) => {
   await countMade(u, made.generations);
   const entry = made.entry;
   if (entry) return json({ ...entry, rev });
-  const direct = lastResort(effectiveKey);
-  return json({ url: direct, provider: direct ? 'pollinations' : 'none', rev });
+  return json({ url: null, provider: 'none', rev });
 });

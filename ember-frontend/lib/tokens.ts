@@ -186,10 +186,6 @@ export function hashId(id: string): number {
   return h % 100000;
 }
 
-/** Keyless Pollinations image URL (fallback when Gemini isn't configured). */
-export function pollinationsUrl(prompt: string, width: number, height: number, seed: number): string {
-  return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${width}&height=${height}&nologo=true&seed=${seed}`;
-}
 
 /**
  * Professional food-photography direction (foodgawker / editorial cookbook
@@ -374,7 +370,7 @@ export function stepImagePrompt(cuisine: string, stepText: string, _title?: stri
  * The image to show for a recipe: the user's uploaded photo if present,
  * otherwise our same-origin image proxy (/api/img/recipe/:id). The proxy
  * resolves to a cached Vercel Blob image (generated once via Gemini "Nano
- * Banana" or server-side Pollinations) — so the browser never calls an image
+ * Banana") — so the browser never calls an image
  * provider directly and per-IP rate limits can't break a gallery of thumbnails.
  * Usable as an <img src> or a CSS background URL.
  */
@@ -389,10 +385,6 @@ export function recipeThumbUrl(r: ImageableRecipe): string {
   return `/api/img/recipe/${r.id}?s=thumb`;
 }
 
-/** Keyless Pollinations instructional image for one method step. */
-export function stepImageUrl(recipeId: string, cuisine: string, stepIndex: number, stepText: string, title?: string): string {
-  return pollinationsUrl(stepImagePrompt(cuisine, stepText, title), 512, 340, hashId(recipeId + ':' + stepIndex));
-}
 
 const CUISINE_EMOJI: Record<string, string> = {
   Italian: '🍝', Japanese: '🍱', Thai: '🍜', Mexican: '🌮', Indian: '🍛',

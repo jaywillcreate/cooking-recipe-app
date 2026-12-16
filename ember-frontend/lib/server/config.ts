@@ -95,9 +95,10 @@ export const config = {
 
   genDailyLimit: parseInt(process.env.GEN_DAILY_LIMIT ?? '25', 10),
 
-  // Gemini native image generation ("Nano Banana") for recipe & step imagery.
-  // Optional — when GEMINI_API_KEY is unset, imagery falls back to the keyless
-  // Pollinations generator. GOOGLE_AI_API_KEY is accepted as an alias.
+  // Gemini native image generation ("Nano Banana") for recipe & step imagery —
+  // the only image generator. Without GEMINI_API_KEY, recipes show tinted
+  // placeholders and the visual guide is unavailable. GOOGLE_AI_API_KEY is
+  // accepted as an alias.
   get geminiApiKey(): string | undefined {
     return process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY;
   },
@@ -125,12 +126,6 @@ export const config = {
   // (billed per image in output tokens; check current pricing for the model
   // above). Cached images don't count against this.
   geminiImageDailyLimit: parseInt(process.env.GEMINI_IMAGE_DAILY_LIMIT ?? '100', 10),
-
-  // Pollinations image fallback (used server-side, cached to Blob). Optional
-  // token/referrer lift the anonymous per-IP rate limit — register at
-  // https://enter.pollinations.ai. Referrer defaults to the app name.
-  pollinationsToken: process.env.POLLINATIONS_TOKEN,
-  pollinationsReferrer: process.env.POLLINATIONS_REFERRER ?? 'tastyember.app',
 
   // USDA FoodData Central — the source of truth for calculated recipe macros.
   // Free key from https://fdc.nal.usda.gov/api-key-signup/. Without one we fall

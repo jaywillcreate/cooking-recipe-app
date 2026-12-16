@@ -15,7 +15,7 @@ export const maxDuration = 60; // generation + photo check (+ one corrected retr
  * cookie-free, usable as <img src> or CSS background) instead of an image
  * provider directly — so the provider's per-IP rate limits never break a
  * gallery of thumbnails. Resolves to a cached Vercel Blob URL (302), generating
- * it once via Gemini / server-side Pollinations on a cache miss, and falls back
+ * it once via Gemini on a cache miss, and falls back
  * to a tinted placeholder so a card is never blank.
  *
  * Recipe images are non-sensitive (derived from the public title/cuisine, and
@@ -49,7 +49,7 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
 
     // Cache miss → generate once (rate-limited per IP as a spend/abuse guard).
     await assertRateLimit(`imgproxy:${clientIp(req)}`, 120, 3600, 'Image rate limit');
-    const entry = await resolveGeneratedImage(cacheKey, recipeImagePrompt(recipe.title, recipe.cuisine, recipe.description), size, {
+    const entry = await resolveGeneratedImage(cacheKey, recipeImagePrompt(recipe.title, recipe.cuisine, recipe.description), {
       aspectRatio: '16:9',
       check: { kind: 'hero', brief: heroBrief(recipe.title, recipe.cuisine, recipe.description) },
     });

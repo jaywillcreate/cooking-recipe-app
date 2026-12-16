@@ -86,7 +86,6 @@ export default async function Overview({ searchParams }: { searchParams: { diag?
                 )}
               </td>
             </tr>
-            <tr><td>Pollinations token</td><td>{config.pollinationsToken ? '✓ set' : <span className="admin-muted">—</span>}</td></tr>
           </tbody>
         </table>
 

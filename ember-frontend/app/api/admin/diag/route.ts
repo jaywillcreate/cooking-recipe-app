@@ -28,8 +28,6 @@ export const GET = route(async (req: NextRequest) => {
       geminiEnabled: config.geminiEnabled,
       geminiModel: config.geminiImageModel,
       hasBlobToken: !!blobToken(),
-      hasPollinationsToken: !!config.pollinationsToken,
-      pollinationsReferrer: config.pollinationsReferrer,
       ...(liveTest ? { geminiLiveTest: liveTest } : {}),
       ...(blobTest ? { blobWriteTest: blobTest } : {}),
     },

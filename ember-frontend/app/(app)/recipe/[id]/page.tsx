@@ -57,7 +57,7 @@ export default function RecipeDetailPage() {
       alive = false;
     };
   }, [guideRecipeId]);
-  // Hero dish image: Gemini "Nano Banana" when configured, else Pollinations.
+  // Hero dish image: the generated (Gemini) photo once it exists, else the tinted placeholder.
   const heroFallback = recipe ? recipeImageUrl({ ...recipe, photo: null }) : '';
   const { url: heroImageUrl, ready: heroReady } = useGeneratedImage(recipe?.id ?? '', heroFallback);
 
