@@ -328,7 +328,8 @@ export const imagesApi = {
       body: { recipeId, stepIndex, regenerate: true, feedback },
     }),
   /** Plan the recipe's step photos (once per recipe) before requesting them. Never throws for a missing plan. */
-  prepareGuide: (recipeId: string) => api<{ planned: boolean; provider: ImageProvider }>('/api/images/guide', { body: { recipeId } }),
+  prepareGuide: (recipeId: string, part: 'plan' | 'set') =>
+    api<{ part: string; ok: boolean; provider: ImageProvider }>('/api/images/guide', { body: { recipeId, part } }),
   /** Record 👍/👎 feedback (with optional issue tags) on a step image. */
   feedback: (recipeId: string, stepIndex: number, vote: 1 | -1, tags?: string[], note?: string) =>
     api<{ ok: boolean }>('/api/images/feedback', { body: { recipeId, stepIndex, vote, tags, note } }),

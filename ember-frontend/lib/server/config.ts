@@ -76,6 +76,12 @@ export const config = {
     return req('ANTHROPIC_API_KEY');
   },
   anthropicModel: process.env.ANTHROPIC_MODEL ?? 'claude-sonnet-5',
+  // Model that plans a recipe's visual-guide shots. It writes a short JSON
+  // brief, so a smaller, faster model is a reasonable choice here; unset, it
+  // uses the recipe model.
+  get anthropicGuideModel(): string {
+    return process.env.ANTHROPIC_GUIDE_MODEL || this.anthropicModel;
+  },
   // Recipes with detailed method steps (temps, doneness cues, tips) need more
   // room than the original 2500 — a truncated response = unparseable JSON.
   anthropicMaxTokens: parseInt(process.env.ANTHROPIC_MAX_TOKENS ?? '4000', 10),
@@ -111,7 +117,7 @@ export const config = {
   // Per-user daily cap on Gemini image generations — a safety valve on spend
   // (billed per image in output tokens; check current pricing for the model
   // above). Cached images don't count against this.
-  geminiImageDailyLimit: parseInt(process.env.GEMINI_IMAGE_DAILY_LIMIT ?? '60', 10),
+  geminiImageDailyLimit: parseInt(process.env.GEMINI_IMAGE_DAILY_LIMIT ?? '100', 10),
 
   // Pollinations image fallback (used server-side, cached to Blob). Optional
   // token/referrer lift the anonymous per-IP rate limit — register at

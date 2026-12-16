@@ -135,12 +135,17 @@ async function generateWithGemini(prompt: string, opts: GeminiOpts = {}): Promis
   // if the model rejects the config OR returns no image part — so a model or
   // API-version quirk can never silently disable Gemini.
   const model = opts.model ?? config.geminiImageModel;
+  const started = Date.now();
   const first = await callGemini(key, model, parts, {
     responseModalities: ['IMAGE'],
     imageConfig: { aspectRatio: opts.aspectRatio ?? '4:3', imageSize: config.geminiImageSize },
     thinkingConfig: { thinkingLevel: config.geminiThinkingLevel },
   });
   if (first !== 'retry') return first;
+  // Only worth a second call when the first was refused quickly (a config the
+  // model doesn't accept). After a slow miss there's no time left in the
+  // request to try again.
+  if (Date.now() - started > 12_000) return null;
   const second = await callGemini(key, model, parts, undefined);
   return second === 'retry' ? null : second;
 }
@@ -710,7 +715,9 @@ export async function resolveStepImage(params: {
           references.push(inline);
         }
       };
-      await attach('set', await resolveKitchenSet());
+      // Cached only: the set is made by the guide's own preparation call, never
+      // inside a step request (which has just enough time for its own photo).
+      await attach('set', (await getCached(KITCHEN_SET_KEY))?.url);
       if (params.plated && params.heroCacheKey) {
         const hero = await getCached(params.heroCacheKey);
         if (hero?.provider === 'gemini') await attach('dish', hero.url);

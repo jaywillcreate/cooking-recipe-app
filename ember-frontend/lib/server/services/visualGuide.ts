@@ -3,7 +3,9 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { query, queryOne } from '../db';
 import { logger } from '../logger';
-import { runGeneration, extractJson } from './ai';
+import Anthropic from '@anthropic-ai/sdk';
+import { config } from '../config';
+import { extractJson } from './ai';
 import type { StepShot } from '@/lib/stepShots';
 
 /**
@@ -32,20 +34,6 @@ function ensureTables(): Promise<void> {
            created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
          )`,
       );
-      // ai_usage.kind is CHECK-constrained; admit 'guide' once, without
-      // touching the constraint again on later cold starts.
-      await query(
-        `DO $$ BEGIN
-           IF NOT EXISTS (
-             SELECT 1 FROM pg_constraint
-              WHERE conname = 'ai_usage_kind_check' AND pg_get_constraintdef(oid) LIKE '%guide%'
-           ) THEN
-             ALTER TABLE ai_usage DROP CONSTRAINT IF EXISTS ai_usage_kind_check;
-             ALTER TABLE ai_usage ADD CONSTRAINT ai_usage_kind_check
-               CHECK (kind IN ('create','daily','web','variant','guide'));
-           END IF;
-         END $$`,
-      );
     })().catch((err) => {
       ensured = null; // allow a retry on the next call
       throw err;
@@ -55,7 +43,7 @@ function ensureTables(): Promise<void> {
 }
 
 const shotSchema = z.object({
-  moment: z.string().min(8).max(600),
+  moment: z.string().min(8).max(500),
   vessel: z.string().max(120).default(''),
   heat: z.enum(['none', 'stovetop', 'oven', 'grill']).catch('none'),
   camera: z.enum(['overhead', 'three-quarter', 'close-up']).catch('three-quarter'),
@@ -114,8 +102,25 @@ function planningPrompt(r: PlannableRecipe): string {
     '- plated: true only when the finished dish is being assembled, garnished or served on its plate or bowl.\n' +
     '- Be concrete about colour and texture ("blistered black in spots", "opaque and flaking"). No brand names and no lettering.\n\n' +
     'Respond with ONLY valid JSON, no markdown fences, exactly this shape:\n' +
-    '{"shots":[{"step":1,"moment":"what the camera sees, max 50 words","vessel":"e.g. 12-inch cast-iron skillet","heat":"none|stovetop|oven|grill","camera":"overhead|three-quarter|close-up","hands":"none|one|two","tool":"utensil in use, or empty","visible":["each food in frame with its state, max 6"],"plated":false}]}'
+    '{"shots":[{"step":1,"moment":"what the camera sees, max 35 words","vessel":"e.g. 12-inch cast-iron skillet","heat":"none|stovetop|oven|grill","camera":"overhead|three-quarter|close-up","hands":"none|one|two","tool":"utensil in use, or empty","visible":["each food in frame with its state, max 5"],"plated":false}]}'
   );
+}
+
+// The plan has to come back well inside one serverless request. One attempt,
+// a hard deadline, no SDK retries — if it can't be planned in time the guide
+// falls back to the keyword prompts and the plan is tried again next time.
+const PLAN_TIMEOUT_MS = 45_000;
+const PLAN_MAX_TOKENS = 3000;
+
+async function recordPlanningUsage(userId: string, inTok: number, outTok: number, success: boolean, error: string | null): Promise<void> {
+  const insert = (kind: string) =>
+    query(
+      `INSERT INTO ai_usage (user_id, kind, model, input_tokens, output_tokens, success, error) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [userId, kind, config.anthropicGuideModel, inTok, outTok, success, error],
+    );
+  // 'guide' is allowed once db/schema.sql has been applied; until then the
+  // CHECK constraint rejects it, so file the call under 'variant' (also uncounted).
+  await insert('guide').catch(() => insert('variant')).catch((err) => logger.warn({ err: String(err) }, 'Failed to write ai_usage row'));
 }
 
 /**
@@ -126,25 +131,31 @@ export async function prepareShotList(recipe: PlannableRecipe, userId: string): 
   if (!recipe.steps?.length) return null;
   const existing = await getShotList(recipe);
   if (existing) return existing;
+  let inTok = 0;
+  let outTok = 0;
   try {
     await ensureTables();
-    const shots = await runGeneration(
-      planningPrompt(recipe),
-      { kind: 'guide', userId, profile: { cuisines: [], diets: [], allergies: '', skill: '', goal: '' }, params: {} },
-      (text) => {
-        const plan = planSchema.parse(extractJson(text));
-        if (plan.shots.length < recipe.steps.length) throw new Error('shot_plan_too_short');
-        return plan.shots.slice(0, recipe.steps.length) as StepShot[];
-      },
-      (attempt) => 3500 * (attempt + 1),
-    );
+    const client = new Anthropic({ apiKey: config.anthropicApiKey, maxRetries: 0, timeout: PLAN_TIMEOUT_MS });
+    const msg = await client.messages.create({
+      model: config.anthropicGuideModel,
+      max_tokens: PLAN_MAX_TOKENS,
+      messages: [{ role: 'user', content: planningPrompt(recipe) }],
+    });
+    inTok = msg.usage.input_tokens;
+    outTok = msg.usage.output_tokens;
+    const text = msg.content.filter((b): b is Anthropic.TextBlock => b.type === 'text').map((b) => b.text).join('');
+    const plan = planSchema.parse(extractJson(text));
+    if (plan.shots.length < recipe.steps.length) throw new Error('shot_plan_too_short');
+    const shots = plan.shots.slice(0, recipe.steps.length) as StepShot[];
     await query(
       `INSERT INTO step_shot_lists (recipe_id, version, recipe_hash, shots) VALUES ($1, $2, $3, $4)
        ON CONFLICT (recipe_id) DO UPDATE SET version = $2, recipe_hash = $3, shots = $4, created_at = now()`,
       [recipe.id, SHOTLIST_VERSION, recipeHash(recipe), JSON.stringify(shots)],
     );
+    await recordPlanningUsage(userId, inTok, outTok, true, null);
     return shots;
   } catch (err) {
+    await recordPlanningUsage(userId, inTok, outTok, false, String(err).slice(0, 300));
     logger.warn({ err: String(err), recipeId: recipe.id }, 'Visual-guide planning failed — using the heuristic prompts');
     return null;
   }
